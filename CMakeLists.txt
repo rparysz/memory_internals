@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.20)
+project(memory_internals C CXX)
+
+# The allocator is C; tests and benchmarks are C++ calling the C API.
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_compile_options(-O2 -march=native -Wall -Wextra)
+
+# Enable compile command to ease indexing with e.g. clangd
+set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
+
+# After configure, symlink compile_commands.json to project root so clangd finds
+# it without needing a manual step. Works on Linux/macOS; no-op on Windows.
+add_custom_target(
+  symlink_compile_commands ALL
+  COMMAND
+    ${CMAKE_COMMAND} -E create_symlink ${CMAKE_BINARY_DIR}/compile_commands.json
+    ${CMAKE_SOURCE_DIR}/compile_commands.json
+  COMMENT "Symlinking compile_commands.json to project root")
+
+# Google Benchmark. If configure fails here with "Could not find a package
+# configuration file provided by benchmark", install the dev package:
+#   Fedora: sudo dnf install google-benchmark-devel
+#   Ubuntu: sudo apt install libbenchmark-dev
+#   Arch:   sudo pacman -S benchmark
+find_package(benchmark REQUIRED)
+
+find_package(GTest REQUIRED)
+include(GoogleTest)
+
+# The allocator library (C). Each stage adds a source file here.
+add_library(mem_alloc
+  src/allocator/mmap_allocator.c)
+target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
+
+# Correctness tests (C++, plain asserts, run via ctest).
+enable_testing()
+add_executable(test_mmap_allocator tests/test_mmap_allocator.cpp)
+target_link_libraries(test_mmap_allocator PRIVATE
+  mem_alloc
+  GTest::gtest
+  GTest::gtest_main)
+
+gtest_discover_tests(test_mmap_allocator)
+
+# Benchmarks (C++).
+add_executable(bench_mmap_allocator bench/bench_mmap_allocator.cpp)
+target_link_libraries(bench_mmap_allocator PRIVATE
+                      mem_alloc benchmark::benchmark)
