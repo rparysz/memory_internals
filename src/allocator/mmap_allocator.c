@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define MEM_ALIGIN alignof(max_align_t)
 #define MAGIC 0x12345678u
@@ -13,7 +14,8 @@
 
 typedef struct
 {
-  size_t size;
+  size_t user_size;
+  size_t mapped_size;
   uint32_t magic;
 } header_t;
 
@@ -52,7 +54,7 @@ void mem_destroy(mem_allocator* a)
 
 void* mem_alloc(mem_allocator* a, size_t size)
 {
-  size_t mmap_size;
+  size_t mmap_size, page_size;
   void* ptr;
   header_t* h;
 
@@ -67,7 +69,8 @@ void* mem_alloc(mem_allocator* a, size_t size)
     return NULL;
   }
 
-  mmap_size = size + sizeof(header_t);
+  page_size = (size_t) sysconf(_SC_PAGESIZE);
+  mmap_size = (size + HEADER_SIZE + page_size - 1) & ~(page_size - 1);
   ptr = mmap(NULL, mmap_size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
 
   if (ptr == MAP_FAILED)
@@ -77,19 +80,19 @@ void* mem_alloc(mem_allocator* a, size_t size)
   }
 
   h = (header_t*) ptr;
-  h->size = size;
+  h->user_size = size;
+  h->mapped_size = mmap_size;
   h->magic = MAGIC;
 
   a->bytes_mapped += mmap_size;
   a->live_allocations++;
 
-  return (header_t*) ptr + 1;
+  return (uint8_t*) ptr + HEADER_SIZE;
 }
 
 void mem_free(mem_allocator* a, void* ptr)
 {
   header_t* h;
-  size_t munmap_size;
 
   if (!a)
   {
@@ -110,7 +113,7 @@ void mem_free(mem_allocator* a, void* ptr)
     return;
   }
 
-  h = (header_t*) ptr - 1;
+  h = (header_t*) ((uint8_t*) ptr - HEADER_SIZE);
 
   if (h->magic != MAGIC)
   {
@@ -118,11 +121,9 @@ void mem_free(mem_allocator* a, void* ptr)
     return;
   }
 
-  munmap_size = h->size + sizeof(header_t);
-
-  munmap(h, munmap_size);
-  a->bytes_mapped -= munmap_size;
+  a->bytes_mapped -= h->mapped_size;
   a->live_allocations--;
+  munmap(h, h->mapped_size);
 }
 
 size_t mem_live_allocations(const mem_allocator* a)
