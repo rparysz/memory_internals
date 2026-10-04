@@ -1,0 +1,6 @@
+# C++ TUs (gtest, bench) record std symbols under C++ headers (<cstdlib>, <cstring>)
+# in the background index, which clangd then offers when completing in .c files.
+If:
+  PathMatch: (tests|bench)/.*
+Index:
+  Background: Skip
