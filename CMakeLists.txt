@@ -33,7 +33,10 @@ include(GoogleTest)
 
 # The allocator library (C). Each stage adds a source file here.
 add_library(mem_alloc
-  src/allocator/mmap_allocator.c)
+  src/allocator/allocator.c
+  src/allocator/mmap_backend.c
+  src/allocator/freelist_backend.c)
+
 target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
 
 # Correctness tests (C++, plain asserts, run via ctest).

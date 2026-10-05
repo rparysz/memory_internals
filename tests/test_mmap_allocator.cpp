@@ -9,11 +9,11 @@
 class MemAllocator : public ::testing::Test
 {
 protected:
-  mem_allocator* mAllocator = nullptr;
+  allocator_t* mAllocator = nullptr;
 
   void SetUp() override
   {
-    mAllocator = mem_create();
+    mAllocator = mem_create(MEM_BACKEND_ID_MMAP);
     ASSERT_NE(mAllocator, nullptr);
   }
 
