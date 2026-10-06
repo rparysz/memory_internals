@@ -51,7 +51,7 @@ static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
     case MEM_BACKEND_ID_MMAP:
       return backend_get_mmap_api();
     case MEM_BACKEND_ID_FREELIST:
-      return NULL;
+      return backend_get_freelist_api();
   }
 
   return NULL;
