@@ -61,6 +61,26 @@ static footer_t* get_prev_footer(block_t* block)
   return (footer_t*) ((char*) block - FOOTER_SIZE);
 }
 
+static void list_unlink(freelist_impl_t* fl, block_t* b)
+{
+  block_t* bnext = protect_ptr(&b->next, b->next);
+  block_t* bprev = protect_ptr(&b->prev, b->prev);
+
+  if (bprev)
+  {
+    bprev->next = protect_ptr(&bprev->next, bnext);
+  }
+  else
+  {
+    fl->free_head = bnext;
+  }
+
+  if (bnext)
+  {
+    bnext->prev = protect_ptr(&bnext->prev, bprev);
+  }
+}
+
 static void update_block_size(block_t* block, size_t size)
 {
   block->size = size;
@@ -70,7 +90,6 @@ static void update_block_size(block_t* block, size_t size)
 static void* freelist_create(void)
 {
   block_t* first_block;
-  footer_t* footer;
   freelist_impl_t* impl;
   char* raw_bytes = os_mmap(FREE_LIST_ARENA_SIZE);
 
@@ -219,9 +238,9 @@ static void* freelist_alloc(void* impl, size_t size)
 static size_t freelist_free(void* impl, void* ptr)
 {
   freelist_impl_t* freelist_impl;
-  block_t *block, *next, *nnext, *nprev;
+  block_t *block, *next, *prevb;
   size_t user_size;
-  char* arena_end;
+  char *arena_end, *arena_start;
 
   if (impl == NULL)
   {
@@ -248,6 +267,8 @@ static size_t freelist_free(void* impl, void* ptr)
     return 0;
   }
 
+  user_size = block->user_size;
+
   freelist_impl = (freelist_impl_t*) impl;
   arena_end = (char*) ((char*) freelist_impl + freelist_impl->arena_size);
   next = (block_t*) ((char*) block + block->size);
@@ -256,28 +277,25 @@ static size_t freelist_free(void* impl, void* ptr)
   {
     if (next->is_free)
     {
-      nnext = protect_ptr(&next->next, next->next);
-      nprev = protect_ptr(&next->prev, next->prev);
-
-      if (nprev)
-      {
-        nprev->next = protect_ptr(&nprev->next, nnext);
-      }
-      else
-      {
-        freelist_impl->free_head = nnext;
-      }
-
-      if (nnext)
-      {
-        nnext->prev = protect_ptr(&nnext->prev, nprev);
-      }
-
+      list_unlink(freelist_impl, next);
       update_block_size(block, block->size + next->size);
     }
   }
 
-  user_size = block->user_size;
+  arena_start = (char*) freelist_impl + IMPL_SIZE;
+
+  if ((char*) block > arena_start)
+  {
+    prevb = (block_t*) ((char*) block - get_prev_footer(block)->size);
+
+    if (prevb->is_free)
+    {
+      list_unlink(freelist_impl, prevb);
+      update_block_size(prevb, prevb->size + block->size);
+      block = prevb;
+    }
+  }
+
   block->is_free = true;
 
   block->next = protect_ptr(&block->next, freelist_impl->free_head);
