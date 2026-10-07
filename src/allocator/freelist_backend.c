@@ -22,10 +22,16 @@ typedef struct block
 {
   size_t size;
   size_t user_size;
+  struct block* prev;
   struct block* next;
   uint32_t magic;
   bool is_free;
 } block_t;
+
+typedef struct
+{
+  size_t size;
+} footer_t;
 
 typedef struct
 {
@@ -35,6 +41,7 @@ typedef struct
 
 #define FREE_LIST_ARENA_SIZE (1024 * 1024)
 #define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
+#define FOOTER_SIZE MEM_ALIGN_UP(sizeof(footer_t), MEM_ALIGN)
 #define IMPL_SIZE MEM_ALIGN_UP(sizeof(freelist_impl_t), MEM_ALIGN)
 _Static_assert(BLOCK_HEADER_SIZE % MEM_ALIGN == 0, "payload must be max-aligned");
 _Static_assert(IMPL_SIZE % MEM_ALIGN == 0, "impl_size must be max-aligned");
@@ -44,9 +51,26 @@ static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
 }
 
+static footer_t* get_own_footer(block_t* block)
+{
+  return (footer_t*) ((char*) block + block->size - FOOTER_SIZE);
+}
+
+static footer_t* get_prev_footer(block_t* block)
+{
+  return (footer_t*) ((char*) block - FOOTER_SIZE);
+}
+
+static void update_block_size(block_t* block, size_t size)
+{
+  block->size = size;
+  get_own_footer(block)->size = size;
+}
+
 static void* freelist_create(void)
 {
   block_t* first_block;
+  footer_t* footer;
   freelist_impl_t* impl;
   char* raw_bytes = os_mmap(FREE_LIST_ARENA_SIZE);
 
@@ -56,9 +80,10 @@ static void* freelist_create(void)
   }
 
   first_block = (block_t*) (raw_bytes + IMPL_SIZE);
-  first_block->size = FREE_LIST_ARENA_SIZE - IMPL_SIZE;
+  update_block_size(first_block, FREE_LIST_ARENA_SIZE - IMPL_SIZE);
   first_block->is_free = true;
   first_block->next = protect_ptr(&first_block->next, NULL);
+  first_block->prev = protect_ptr(&first_block->prev, NULL);
   first_block->magic = BLOCK_MAGIC(first_block);
 
   impl = (freelist_impl_t*) raw_bytes;
@@ -107,7 +132,7 @@ static void* freelist_alloc(void* impl, size_t size)
   // If needed size weren't a multiple of MEM_ALIGN, the reminder block and its payload would land misaligned.
   // Rounding the requested size keeps needed_size a multiple of MEM_ALIGN, so every craved block stays on
   // aligned boundary.
-  block_size_total = BLOCK_HEADER_SIZE + MEM_ALIGN_UP(size, MEM_ALIGN);
+  block_size_total = BLOCK_HEADER_SIZE + MEM_ALIGN_UP(size, MEM_ALIGN) + FOOTER_SIZE;
 
   // Find the first suitable block that can satisfy the needed size
   while (cur && cur->size < block_size_total)
@@ -123,7 +148,7 @@ static void* freelist_alloc(void* impl, size_t size)
   }
 
   // Minimum size needed for the reminder block
-  rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN;
+  rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN + FOOTER_SIZE;
 
   // Reveal real next block
   real_next = protect_ptr(&cur->next, cur->next);
@@ -138,14 +163,15 @@ static void* freelist_alloc(void* impl, size_t size)
   {
     // SPLIT. The remainder is carved from the tail of cur.
     rem = (block_t*) ((char*) cur + block_size_total); // remainder starts right after the used part
-    rem->size = cur->size - block_size_total;          // remainder owns the leftover bytes
+    update_block_size(rem, cur->size - block_size_total);
     rem->is_free = true;
     rem->next = protect_ptr(&rem->next, real_next); // remainder takes cur's place in the free list
+    rem->prev = protect_ptr(&rem->prev, prev);
     rem->magic = BLOCK_MAGIC(rem);
 
     // cur now owns ONLY the used part. Must shrink it, or cur and rem would
     // both claim the tail bytes -> overlap/corruption.
-    cur->size = block_size_total;
+    update_block_size(cur, block_size_total);
 
     if (prev)
     {
@@ -154,6 +180,11 @@ static void* freelist_alloc(void* impl, size_t size)
     else
     {
       freelist_impl->free_head = rem;
+    }
+
+    if (real_next)
+    {
+      real_next->prev = protect_ptr(&real_next->prev, rem);
     }
   }
   else
@@ -169,6 +200,11 @@ static void* freelist_alloc(void* impl, size_t size)
     else
     {
       freelist_impl->free_head = real_next;
+    }
+
+    if (real_next)
+    {
+      real_next->prev = protect_ptr(&real_next->prev, prev);
     }
   }
 
@@ -216,6 +252,13 @@ static size_t freelist_free(void* impl, void* ptr)
 
   freelist_impl = (freelist_impl_t*) impl;
   block->next = protect_ptr(&block->next, freelist_impl->free_head);
+  block->prev = protect_ptr(&block->prev, NULL);
+
+  if (freelist_impl->free_head != NULL)
+  {
+    freelist_impl->free_head->prev = protect_ptr(&freelist_impl->free_head->prev, block);
+  }
+
   freelist_impl->free_head = block;
 
   return user_size;
