@@ -219,8 +219,9 @@ static void* freelist_alloc(void* impl, size_t size)
 static size_t freelist_free(void* impl, void* ptr)
 {
   freelist_impl_t* freelist_impl;
-  block_t* block;
+  block_t *block, *next, *nnext, *nprev;
   size_t user_size;
+  char* arena_end;
 
   if (impl == NULL)
   {
@@ -247,10 +248,38 @@ static size_t freelist_free(void* impl, void* ptr)
     return 0;
   }
 
+  freelist_impl = (freelist_impl_t*) impl;
+  arena_end = (char*) ((char*) freelist_impl + freelist_impl->arena_size);
+  next = (block_t*) ((char*) block + block->size);
+
+  if ((char*) next + BLOCK_HEADER_SIZE <= arena_end)
+  {
+    if (next->is_free)
+    {
+      nnext = protect_ptr(&next->next, next->next);
+      nprev = protect_ptr(&next->prev, next->prev);
+
+      if (nprev)
+      {
+        nprev->next = protect_ptr(&nprev->next, nnext);
+      }
+      else
+      {
+        freelist_impl->free_head = nnext;
+      }
+
+      if (nnext)
+      {
+        nnext->prev = protect_ptr(&nnext->prev, nprev);
+      }
+
+      update_block_size(block, block->size + next->size);
+    }
+  }
+
   user_size = block->user_size;
   block->is_free = true;
 
-  freelist_impl = (freelist_impl_t*) impl;
   block->next = protect_ptr(&block->next, freelist_impl->free_head);
   block->prev = protect_ptr(&block->prev, NULL);
 
