@@ -51,24 +51,100 @@ static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
 }
 
-static footer_t* get_own_footer(block_t* block)
+static footer_t* get_own_footer(block_t* b)
 {
-  return (footer_t*) ((char*) block + block->size - FOOTER_SIZE);
+  return (footer_t*) ((uint8_t*) b + b->size - FOOTER_SIZE);
 }
 
-static footer_t* get_prev_footer(block_t* block)
+static footer_t* get_prev_footer(block_t* b)
 {
-  return (footer_t*) ((char*) block - FOOTER_SIZE);
+  return (footer_t*) ((uint8_t*) b - FOOTER_SIZE);
+}
+
+static block_t* get_next(block_t* b)
+{
+  return protect_ptr(&b->next, b->next);
+}
+
+static block_t* get_prev(block_t* b)
+{
+  return protect_ptr(&b->prev, b->prev);
+}
+
+static void set_next(block_t* b, block_t* next)
+{
+  b->next = protect_ptr(&b->next, next);
+}
+
+static void set_prev(block_t* b, block_t* prev)
+{
+  b->prev = protect_ptr(&b->prev, prev);
+}
+
+static void* payload_of(block_t* b)
+{
+  return (uint8_t*) b + BLOCK_HEADER_SIZE;
+}
+
+static block_t* block_from_payload(void* p)
+{
+  return (block_t*) ((uint8_t*) p - BLOCK_HEADER_SIZE);
+}
+
+static void update_block_size(block_t* b, size_t size)
+{
+  b->size = size;
+  get_own_footer(b)->size = size;
+}
+
+static block_t* next_physical(freelist_impl_t* fl, block_t* b)
+{
+  block_t* n = (block_t*) ((uint8_t*) b + b->size);
+  uint8_t* arena_end = (uint8_t*) fl + fl->arena_size;
+  return ((uint8_t*) n + BLOCK_HEADER_SIZE <= arena_end) ? n : NULL;
+}
+
+static block_t* prev_physical(freelist_impl_t* fl, block_t* b)
+{
+  uint8_t* arena_start = (uint8_t*) fl + IMPL_SIZE;
+  if ((uint8_t*) b <= arena_start)
+  {
+    return NULL;
+  }
+
+  return (block_t*) ((uint8_t*) b - get_prev_footer(b)->size);
+}
+
+static void list_replace(freelist_impl_t* fl, block_t* old, block_t* new)
+{
+  block_t* p = get_prev(old);
+  block_t* n = get_next(old);
+  set_next(new, n);
+  set_prev(new, p);
+
+  if (p)
+  {
+    set_next(p, new);
+  }
+  else
+  {
+    fl->free_head = new;
+  }
+
+  if (n)
+  {
+    set_prev(n, new);
+  }
 }
 
 static void list_unlink(freelist_impl_t* fl, block_t* b)
 {
-  block_t* bnext = protect_ptr(&b->next, b->next);
-  block_t* bprev = protect_ptr(&b->prev, b->prev);
+  block_t* bnext = get_next(b);
+  block_t* bprev = get_prev(b);
 
   if (bprev)
   {
-    bprev->next = protect_ptr(&bprev->next, bnext);
+    set_next(bprev, bnext);
   }
   else
   {
@@ -77,21 +153,61 @@ static void list_unlink(freelist_impl_t* fl, block_t* b)
 
   if (bnext)
   {
-    bnext->prev = protect_ptr(&bnext->prev, bprev);
+    set_prev(bnext, bprev);
   }
 }
 
-static void update_block_size(block_t* block, size_t size)
+static void list_push_front(freelist_impl_t* fl, block_t* b)
 {
-  block->size = size;
-  get_own_footer(block)->size = size;
+  block_t* old = fl->free_head;
+  set_next(b, old);
+  set_prev(b, NULL);
+
+  // Head can be null if the freelist is exhausted
+  if (old)
+  {
+    set_prev(old, b);
+  }
+
+  fl->free_head = b;
+}
+
+static void forward_coalesce(freelist_impl_t* fl, block_t* b)
+{
+  block_t* n = next_physical(fl, b);
+
+  if (n)
+  {
+    if (n->is_free)
+    {
+      list_unlink(fl, n);
+      update_block_size(b, b->size + n->size);
+    }
+  }
+}
+
+static block_t* backward_coalesce(freelist_impl_t* fl, block_t* b)
+{
+  block_t* p = prev_physical(fl, b);
+
+  if (p)
+  {
+    if (p->is_free)
+    {
+      list_unlink(fl, p);
+      update_block_size(p, p->size + b->size);
+      return p;
+    }
+  }
+
+  return b;
 }
 
 static void* freelist_create(void)
 {
   block_t* first_block;
   freelist_impl_t* impl;
-  char* raw_bytes = os_mmap(FREE_LIST_ARENA_SIZE);
+  uint8_t* raw_bytes = os_mmap(FREE_LIST_ARENA_SIZE);
 
   if (raw_bytes == NULL)
   {
@@ -100,9 +216,9 @@ static void* freelist_create(void)
 
   first_block = (block_t*) (raw_bytes + IMPL_SIZE);
   update_block_size(first_block, FREE_LIST_ARENA_SIZE - IMPL_SIZE);
+  set_next(first_block, NULL);
+  set_prev(first_block, NULL);
   first_block->is_free = true;
-  first_block->next = protect_ptr(&first_block->next, NULL);
-  first_block->prev = protect_ptr(&first_block->prev, NULL);
   first_block->magic = BLOCK_MAGIC(first_block);
 
   impl = (freelist_impl_t*) raw_bytes;
@@ -129,7 +245,7 @@ static void freelist_destroy(void* impl)
 static void* freelist_alloc(void* impl, size_t size)
 {
   size_t block_size_total, rem_min_size;
-  block_t *prev, *cur, *rem, *real_next;
+  block_t *cur, *rem;
   freelist_impl_t* freelist_impl;
 
   if (impl == NULL)
@@ -144,7 +260,6 @@ static void* freelist_alloc(void* impl, size_t size)
   }
 
   freelist_impl = (freelist_impl_t*) impl;
-  prev = NULL;
   cur = freelist_impl->free_head;
 
   // Align the size in case of split below so that the reminder block lands clearly aligmend.
@@ -156,8 +271,7 @@ static void* freelist_alloc(void* impl, size_t size)
   // Find the first suitable block that can satisfy the needed size
   while (cur && cur->size < block_size_total)
   {
-    prev = cur;
-    cur = protect_ptr(&cur->next, cur->next);
+    cur = get_next(cur);
   }
 
   // Arena exhausted
@@ -169,78 +283,38 @@ static void* freelist_alloc(void* impl, size_t size)
   // Minimum size needed for the reminder block
   rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN + FOOTER_SIZE;
 
-  // Reveal real next block
-  real_next = protect_ptr(&cur->next, cur->next);
-
   // Split or take whole?
-  // cur already fits. If the leftover after carving out block_total_size can
-  // itself be a usable free block (own header + at least one minimum payload,
-  // i.e. rem_min_size), split it off. Otherwise the leftover would be an
-  // unusable piece, so hand out the whole block and accept the slack as
-  // internal fragmentation.
   if (cur->size >= (block_size_total + rem_min_size))
   {
     // SPLIT. The remainder is carved from the tail of cur.
-    rem = (block_t*) ((char*) cur + block_size_total); // remainder starts right after the used part
+    rem = (block_t*) ((uint8_t*) cur + block_size_total); // remainder starts right after the used part
     update_block_size(rem, cur->size - block_size_total);
     rem->is_free = true;
-    rem->next = protect_ptr(&rem->next, real_next); // remainder takes cur's place in the free list
-    rem->prev = protect_ptr(&rem->prev, prev);
     rem->magic = BLOCK_MAGIC(rem);
+    list_replace(freelist_impl, cur, rem);
 
     // cur now owns ONLY the used part. Must shrink it, or cur and rem would
     // both claim the tail bytes -> overlap/corruption.
     update_block_size(cur, block_size_total);
-
-    if (prev)
-    {
-      prev->next = protect_ptr(&prev->next, rem);
-    }
-    else
-    {
-      freelist_impl->free_head = rem;
-    }
-
-    if (real_next)
-    {
-      real_next->prev = protect_ptr(&real_next->prev, rem);
-    }
   }
   else
   {
-    // NO SPLIT. Give the whole block away; cur->size stays unchanged, so the
-    // slack rides with the allocation and is recovered intact on free. (Setting
-    // cur->size to user_size_aligned here would orphan the slack bytes -> leaked
-    // inside the arena forever.) Just unlink cur from the free list.
-    if (prev)
-    {
-      prev->next = protect_ptr(&prev->next, real_next);
-    }
-    else
-    {
-      freelist_impl->free_head = real_next;
-    }
-
-    if (real_next)
-    {
-      real_next->prev = protect_ptr(&real_next->prev, prev);
-    }
+    // NO SPLIT.
+    list_unlink(freelist_impl, cur);
   }
 
   cur->is_free = false; // owned by the caller now
-  cur->next = NULL;     // no longer a free-list node
   cur->user_size = size;
   cur->magic = BLOCK_MAGIC(cur);
 
-  return (char*) cur + BLOCK_HEADER_SIZE; // payload, just past the header
+  return payload_of(cur);
 }
 
 static size_t freelist_free(void* impl, void* ptr)
 {
   freelist_impl_t* freelist_impl;
-  block_t *block, *next, *prevb;
+  block_t* block;
   size_t user_size;
-  char *arena_end, *arena_start;
 
   if (impl == NULL)
   {
@@ -248,12 +322,14 @@ static size_t freelist_free(void* impl, void* ptr)
     return 0;
   }
 
+  freelist_impl = (freelist_impl_t*) impl;
+
   if (ptr == NULL)
   {
     return 0;
   }
 
-  block = (block_t*) ((char*) ptr - BLOCK_HEADER_SIZE);
+  block = block_from_payload(ptr);
 
   if (block->magic != BLOCK_MAGIC(block))
   {
@@ -269,45 +345,11 @@ static size_t freelist_free(void* impl, void* ptr)
 
   user_size = block->user_size;
 
-  freelist_impl = (freelist_impl_t*) impl;
-  arena_end = (char*) ((char*) freelist_impl + freelist_impl->arena_size);
-  next = (block_t*) ((char*) block + block->size);
-
-  if ((char*) next + BLOCK_HEADER_SIZE <= arena_end)
-  {
-    if (next->is_free)
-    {
-      list_unlink(freelist_impl, next);
-      update_block_size(block, block->size + next->size);
-    }
-  }
-
-  arena_start = (char*) freelist_impl + IMPL_SIZE;
-
-  if ((char*) block > arena_start)
-  {
-    prevb = (block_t*) ((char*) block - get_prev_footer(block)->size);
-
-    if (prevb->is_free)
-    {
-      list_unlink(freelist_impl, prevb);
-      update_block_size(prevb, prevb->size + block->size);
-      block = prevb;
-    }
-  }
+  forward_coalesce(freelist_impl, block);
+  block = backward_coalesce(freelist_impl, block);
 
   block->is_free = true;
-
-  block->next = protect_ptr(&block->next, freelist_impl->free_head);
-  block->prev = protect_ptr(&block->prev, NULL);
-
-  if (freelist_impl->free_head != NULL)
-  {
-    freelist_impl->free_head->prev = protect_ptr(&freelist_impl->free_head->prev, block);
-  }
-
-  freelist_impl->free_head = block;
-
+  list_push_front(freelist_impl, block);
   return user_size;
 }
 
