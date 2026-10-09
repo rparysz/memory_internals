@@ -232,3 +232,33 @@ TEST_F(FreelistAllocator, BlockReuse)
 
   mem_free(mAllocator, p2);
 }
+
+TEST_F(FreelistAllocator, ForwardCoalesce)
+{
+  void* a = mem_alloc(mAllocator, 100);
+  void* b = mem_alloc(mAllocator, 100);
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+
+  mem_free(mAllocator, b);
+  mem_free(mAllocator, a);
+
+  void* big = mem_alloc(mAllocator, 180);
+  EXPECT_EQ(big, a) << "a+b did not coalesce";
+  mem_free(mAllocator, big);
+}
+
+TEST_F(FreelistAllocator, BackwardCoalesce)
+{
+  void* a = mem_alloc(mAllocator, 100);
+  void* b = mem_alloc(mAllocator, 100);
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+
+  mem_free(mAllocator, a);
+  mem_free(mAllocator, b);
+
+  void* big = mem_alloc(mAllocator, 180);
+  EXPECT_EQ(big, a) << "a+b did not coalesce";
+  mem_free(mAllocator, big);
+}
