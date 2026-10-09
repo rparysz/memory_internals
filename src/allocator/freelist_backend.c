@@ -1,11 +1,53 @@
 /**
- *
  * File: freelist_backend.c
- *
  * Author: Rafal Parysz
  * Date: Sat 03 Oct 2026
  *
- * @brief Implementation of freelist_backend
+ * @brief Free-list arena allocator backend (first-fit + split + coalescing).
+ *
+ * One mmap'd arena, self-hosted: freelist_impl_t sits at the front, the rest is
+ * tiled by variable-size blocks with no gaps. alloc = first-fit + split.
+ * free = coalesce with free physical neighbours, then push onto a doubly-linked
+ * free list. Freed memory is reused, returned to the OS only on destroy.
+ *
+ * Arena layout (one mmap of FREE_LIST_ARENA_SIZE):
+ *
+ *   mmap base
+ *   |
+ *   v
+ *   +-----------------+-------------+-------------+-------------+----------+
+ *   | freelist_impl_t |   block 0   |   block 1   |   block 2   |   ...    |
+ *   +-----------------+-------------+-------------+-------------+----------+
+ *   |<-- IMPL_SIZE -->|<----------- tiled blocks, no gaps ---------------->|
+ *                     ^                                                    ^
+ *                     first block                                     arena_end
+ *                     (= base + IMPL_SIZE)                   (= base + arena_size)
+ *
+ * One block (block->size counts the WHOLE block, header + payload + footer):
+ *
+ *   block
+ *   |
+ *   v
+ *   +------------------+----------------------------+------------------+
+ *   | block_t header   |   payload (user bytes)     | footer_t         |
+ *   +------------------+----------------------------+------------------+
+ *   |<-BLOCK_HEADER_SZ>|                            |<-- FOOTER_SIZE ->|
+ *   |<----------------------- block->size ---------------------------->|
+ *                      ^                            ^
+ *                 payload_of(b)           footer at b + size - FOOTER_SIZE
+ *                 (= b + BLOCK_HEADER_SIZE)         (via get_own_footer)
+ *
+ * Boundary tags: the footer mirrors block->size, so the block to the LEFT can
+ * be found from its footer at (b - FOOTER_SIZE) -> that's get_prev_footer.
+ * The block to the RIGHT is just (b + block->size) -> next_physical.
+ *
+ * Free-list links (next/prev) live inside free blocks and are XOR-mangled
+ * (safe-linking). free_head is kept raw. Links are meaningful only while free.
+ *
+ * Invariants:
+ *   - header.size == footer.size           (update_block_size writes both)
+ *   - arena is perfectly tiled             (b + b->size == next block or arena_end)
+ *   - payload is MEM_ALIGN-aligned         (BLOCK_HEADER_SIZE/FOOTER_SIZE rounded up)
  */
 
 #include "backend.h"
@@ -15,50 +57,69 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define BLOCK_SECRET 0xABCD1234
-#define BLOCK_MAGIC(block) ((uint32_t) ((uintptr_t) (block) ^ BLOCK_SECRET))
+// ------------------------------------------------------------------------------------------------
+// Types
+// ------------------------------------------------------------------------------------------------
 
+/**
+ * @brief In-arena header at the start of every block. Layout is
+ *        [block_t | payload | footer_t]; links are valid only while free.
+ */
 typedef struct block
 {
-  size_t size;
-  size_t user_size;
+  size_t size;      ///< total block bytes: header + payload + footer
+  size_t user_size; ///< bytes the caller requested (returned by free())
   struct block* prev;
   struct block* next;
   uint32_t magic;
   bool is_free;
 } block_t;
 
+/**
+ * @brief Boundary tag at the block's tail, mirroring block_t::size, so the
+ *        next block can find this one by stepping back from its header.
+ */
 typedef struct
 {
-  size_t size;
+  size_t size; ///< copy of the owning block's total size
 } footer_t;
 
+/**
+ * @brief Per-allocator state, self-hosted at the front of the arena.
+ */
 typedef struct
 {
-  size_t arena_size;
-  block_t* free_head;
+  size_t arena_size;  ///< total mmap'd bytes (for munmap + bytes_mapped)
+  block_t* free_head; ///< head of the doubly-linked free list (raw, not mangled)
 } freelist_impl_t;
 
+// ------------------------------------------------------------------------------------------------
+// Constants
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Secret XORed into each block's magic sentinel. */
+#define BLOCK_SECRET 0xABCD1234
+/** @brief Address-derived magic for @p block; a relocated/foreign header won't match. */
+#define BLOCK_MAGIC(block) ((uint32_t) ((uintptr_t) (block) ^ BLOCK_SECRET))
+/** @brief Bytes the arena is mmap'd with (1 MiB). */
 #define FREE_LIST_ARENA_SIZE (1024 * 1024)
+/** @brief Block header size, rounded up so the payload stays max-aligned. */
 #define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
+/** @brief Footer (boundary tag) size, rounded up to keep block boundaries aligned. */
 #define FOOTER_SIZE MEM_ALIGN_UP(sizeof(footer_t), MEM_ALIGN)
+/** @brief Bytes reserved at the arena front for freelist_impl_t, kept aligned. */
 #define IMPL_SIZE MEM_ALIGN_UP(sizeof(freelist_impl_t), MEM_ALIGN)
+
 _Static_assert(BLOCK_HEADER_SIZE % MEM_ALIGN == 0, "payload must be max-aligned");
 _Static_assert(IMPL_SIZE % MEM_ALIGN == 0, "impl_size must be max-aligned");
+
+// ------------------------------------------------------------------------------------------------
+// Pointer safety (safe-linking)
+// ------------------------------------------------------------------------------------------------
 
 static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
 {
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
-}
-
-static footer_t* get_own_footer(block_t* b)
-{
-  return (footer_t*) ((uint8_t*) b + b->size - FOOTER_SIZE);
-}
-
-static footer_t* get_prev_footer(block_t* b)
-{
-  return (footer_t*) ((uint8_t*) b - FOOTER_SIZE);
 }
 
 static block_t* get_next(block_t* b)
@@ -79,6 +140,20 @@ static void set_next(block_t* b, block_t* next)
 static void set_prev(block_t* b, block_t* prev)
 {
   b->prev = protect_ptr(&b->prev, prev);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Block geometry & navigation
+// ------------------------------------------------------------------------------------------------
+
+static footer_t* get_own_footer(block_t* b)
+{
+  return (footer_t*) ((uint8_t*) b + b->size - FOOTER_SIZE);
+}
+
+static footer_t* get_prev_footer(block_t* b)
+{
+  return (footer_t*) ((uint8_t*) b - FOOTER_SIZE);
 }
 
 static void* payload_of(block_t* b)
@@ -115,6 +190,24 @@ static block_t* prev_physical(freelist_impl_t* fl, block_t* b)
   return (block_t*) ((uint8_t*) b - get_prev_footer(b)->size);
 }
 
+// ------------------------------------------------------------------------------------------------
+// Free-list operations
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Swap old out of the free list and new into its slot, O(1).
+ *
+ * @param fl the free-list state; free_head moves to new if old was the head.
+ * @param new inherits old's neighbours. The neighbours are re-pointed at @p new, so
+ * @param old becomes unreachable (its own links are left stale — it's about to be
+ *            handed to the caller as an allocated block). Used by the alloc split path.
+ *
+ *   before:   ... <-> [p] <-> [old] <-> [n] <-> ...
+ *   after:    ... <-> [p] <-> [new] <-> [n] <-> ...   (old now off-list)
+ *
+ * p == NULL => old was the head (free_head moves to new);
+ * n == NULL => old was the tail.
+ */
 static void list_replace(freelist_impl_t* fl, block_t* old, block_t* new)
 {
   block_t* p = get_prev(old);
@@ -137,6 +230,21 @@ static void list_replace(freelist_impl_t* fl, block_t* old, block_t* new)
   }
 }
 
+/**
+ * @brief Remove b from the free list, O(1).
+ *
+ * @param fl the free-list state; free_head moves to bnext if b was the head.
+ * @param b removed from the list; its two neighbours are re-pointed at each
+ *          other, routing around b. b's own links are left stale (it's about to
+ *          be allocated or absorbed by a coalesce). Used by alloc no-split and
+ *          by coalescing.
+ *
+ *   before:   ... <-> [bprev] <-> [b] <-> [bnext] <-> ...
+ *   after:    ... <-> [bprev] <---------> [bnext] <-> ...   (b now off-list)
+ *
+ * bprev == NULL => b was the head (free_head moves to bnext);
+ * bnext == NULL => b was the tail.
+ */
 static void list_unlink(freelist_impl_t* fl, block_t* b)
 {
   block_t* bnext = get_next(b);
@@ -157,6 +265,18 @@ static void list_unlink(freelist_impl_t* fl, block_t* b)
   }
 }
 
+/**
+ * @brief Insert b at the head of the free list (LIFO), O(1).
+ *
+ * @param fl the free-list state; free_head is set to b.
+ * @param b becomes the new head: its next points at the old head, its prev is
+ *          NULL, and the old head (if any) back-links to b. Used when freeing.
+ *
+ *   before:   free_head -> [old] <-> [x] <-> ...
+ *   after:    free_head -> [b] <-> [old] <-> [x] <-> ...
+ *
+ * old == NULL => list was empty; b becomes the lone element.
+ */
 static void list_push_front(freelist_impl_t* fl, block_t* b)
 {
   block_t* old = fl->free_head;
@@ -172,6 +292,23 @@ static void list_push_front(freelist_impl_t* fl, block_t* b)
   fl->free_head = b;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Coalescing
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Merge b with the next physical block if that neighbour is free.
+ *
+ * @param fl the free-list state (the absorbed neighbour is unlinked from it).
+ * @param b  the just-freed block; may grow to the right.
+ *
+ * Grows b in place over its right neighbour — b's start address does not change,
+ * so there is nothing to return. The absorbed neighbour is unlinked from the
+ * free list first; update_block_size rewrites b's footer at the new end.
+ *
+ *   before:   [ b (freeing) ][ next (free) ][ ... ]
+ *   after:    [ b ......... grown ........ ][ ... ]
+ */
 static void forward_coalesce(freelist_impl_t* fl, block_t* b)
 {
   block_t* n = next_physical(fl, b);
@@ -186,6 +323,20 @@ static void forward_coalesce(freelist_impl_t* fl, block_t* b)
   }
 }
 
+/**
+ * @brief Merge b into the previous physical block if that neighbour is free.
+ *
+ * @param fl the free-list state (the previous block is unlinked from it).
+ * @param b  the just-freed (and possibly already forward-merged) block.
+ * @return   the merged block: the previous block if merged, otherwise b.
+
+ * The merged block starts at the PREVIOUS block's address, so the anchor moves;
+ * the caller must adopt the return value (block = backward_coalesce(...)). The
+ * previous block is unlinked from the free list, then grown over b.
+ *
+ *   before:   [ prev (free) ][ b (freeing) ][ ... ]
+ *   after:    [ prev ....... grown ....... ][ ... ]   <- returned anchor
+ */
 static block_t* backward_coalesce(freelist_impl_t* fl, block_t* b)
 {
   block_t* p = prev_physical(fl, b);
@@ -203,6 +354,16 @@ static block_t* backward_coalesce(freelist_impl_t* fl, block_t* b)
   return b;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Backend API
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Create a free-list allocator: mmap one arena, self-host the impl at
+ *        its front, and make the rest a single free block.
+ *
+ * @return opaque impl pointer (the arena base), or NULL if the mmap failed.
+ */
 static void* freelist_create(void)
 {
   block_t* first_block;
@@ -228,6 +389,11 @@ static void* freelist_create(void)
   return impl;
 }
 
+/**
+ * @brief Destroy the allocator: unmap the whole arena (impl + all blocks).
+ *
+ * @param impl the allocator created by freelist_create (NULL is a no-op).
+ */
 static void freelist_destroy(void* impl)
 {
   freelist_impl_t* freelist_impl;
@@ -242,6 +408,36 @@ static void freelist_destroy(void* impl)
   os_unmap(impl, freelist_impl->arena_size);
 }
 
+/**
+ * @brief Allocate `size` bytes: first-fit search, splitting the found block
+ *        when the leftover is large enough to be a usable free block.
+ *
+ * @param impl the allocator.
+ * @param size bytes requested (0 returns NULL).
+ * @return pointer to >= size bytes, MEM_ALIGN-aligned, or NULL if none fits.
+
+ * Sizing & alignment. A block must hold a header, the payload, and a footer, so
+ * the total needed is BLOCK_HEADER_SIZE + MEM_ALIGN_UP(size, MEM_ALIGN) +
+ * FOOTER_SIZE. The payload is rounded up to MEM_ALIGN so every block boundary
+ * stays aligned: the returned pointer payload_of(cur) = cur + BLOCK_HEADER_SIZE
+ * is aligned by construction, and after a split the remainder starts at
+ * cur + total, which is aligned only if `total` is a multiple of MEM_ALIGN.
+ * A single unrounded size would misalign that remainder and every block carved
+ * after it (the arena is tiled, so one bad boundary poisons the rest).
+ *
+ * Split vs whole. If the leftover after carving `total` can itself be a usable
+ * free block (own header + footer + at least one MEM_ALIGN payload, i.e.
+ * rem_min_size), split: shrink cur to `total` and put the remainder on the list
+ * in cur's place. Otherwise hand out the whole block; the slack rides with the
+ * allocation as internal fragmentation and is recovered intact on free.
+ *
+ *   split of found block `cur` (size S) for a request needing `total`:
+ *
+ *     before:  [ cur ............... S ............... ]    (on the free list)
+ *     after:   [ cur = total ][ rem = S - total (free) ]    cur -> caller,
+ *                                                           rem replaces cur
+ *
+ */
 static void* freelist_alloc(void* impl, size_t size)
 {
   size_t block_size_total, rem_min_size;
@@ -260,56 +456,66 @@ static void* freelist_alloc(void* impl, size_t size)
   }
 
   freelist_impl = (freelist_impl_t*) impl;
-  cur = freelist_impl->free_head;
-
-  // Align the size in case of split below so that the reminder block lands clearly aligmend.
-  // If needed size weren't a multiple of MEM_ALIGN, the reminder block and its payload would land misaligned.
-  // Rounding the requested size keeps needed_size a multiple of MEM_ALIGN, so every craved block stays on
-  // aligned boundary.
   block_size_total = BLOCK_HEADER_SIZE + MEM_ALIGN_UP(size, MEM_ALIGN) + FOOTER_SIZE;
+  rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN + FOOTER_SIZE;
 
-  // Find the first suitable block that can satisfy the needed size
+  // first-fit
+  cur = freelist_impl->free_head;
   while (cur && cur->size < block_size_total)
   {
     cur = get_next(cur);
   }
 
-  // Arena exhausted
   if (cur == NULL)
   {
-    return NULL;
+    return NULL; // arena exhausted
   }
 
-  // Minimum size needed for the reminder block
-  rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN + FOOTER_SIZE;
-
-  // Split or take whole?
-  if (cur->size >= (block_size_total + rem_min_size))
+  if (cur->size >= block_size_total + rem_min_size)
   {
-    // SPLIT. The remainder is carved from the tail of cur.
-    rem = (block_t*) ((uint8_t*) cur + block_size_total); // remainder starts right after the used part
-    update_block_size(rem, cur->size - block_size_total);
+    rem = (block_t*) ((uint8_t*) cur + block_size_total);
     rem->is_free = true;
     rem->magic = BLOCK_MAGIC(rem);
-    list_replace(freelist_impl, cur, rem);
 
-    // cur now owns ONLY the used part. Must shrink it, or cur and rem would
-    // both claim the tail bytes -> overlap/corruption.
+    update_block_size(rem, cur->size - block_size_total); // size rem BEFORE shrinking cur
     update_block_size(cur, block_size_total);
+    list_replace(freelist_impl, cur, rem);
   }
   else
   {
-    // NO SPLIT.
     list_unlink(freelist_impl, cur);
   }
 
-  cur->is_free = false; // owned by the caller now
+  cur->is_free = false;
   cur->user_size = size;
   cur->magic = BLOCK_MAGIC(cur);
 
   return payload_of(cur);
 }
 
+/**
+ * @brief Free a block: validate, coalesce with free neighbours, push to the list.
+ *
+ * @param impl the allocator.
+ * @param ptr  a payload pointer from freelist_alloc on this allocator (NULL is
+ *             a no-op returning 0).
+ * @return the freed block's user_size (for the orchestrator's accounting), or 0
+ *         if ptr is NULL / foreign / already free.
+ *
+ * Steps:
+ *   1. Recover the header from the payload pointer (block_from_payload).
+ *   2. Validate: magic must match (catches foreign/corrupt pointers) and the
+ *      block must not already be free (catches double-free). Either fails -> 0.
+ *   3. Coalesce: forward (absorb the next physical block if free) THEN backward
+ *      (merge into the previous block if free). Forward+backward order gives a
+ *      full triple-merge when both neighbours are free. backward_coalesce may
+ *      relocate the anchor to the previous block, so reassign `block`.
+ *   4. Push the single resulting block onto the front of the free list (LIFO).
+ *
+ * user_size is read BEFORE coalescing, because coalescing reassigns `block`
+ * (to the previous block) whose user_size is stale.
+ *
+ */
 static size_t freelist_free(void* impl, void* ptr)
 {
   freelist_impl_t* freelist_impl;
@@ -353,6 +559,12 @@ static size_t freelist_free(void* impl, void* ptr)
   return user_size;
 }
 
+/**
+ * @brief Bytes this allocator holds from the OS = the fixed arena size
+ *        (mapped once at create; constant for the allocator's life).
+ *
+ * @param impl the allocator.
+ */
 static size_t freelist_bytes_mapped(const void* impl)
 {
   if (impl == NULL)
@@ -364,6 +576,9 @@ static size_t freelist_bytes_mapped(const void* impl)
   return ((const freelist_impl_t*) impl)->arena_size;
 }
 
+/**
+ * @brief Return this backend's vtable
+ */
 const mem_backend_api_t* backend_get_freelist_api(void)
 {
   static const mem_backend_api_t api = {
