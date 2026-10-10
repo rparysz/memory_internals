@@ -41,13 +41,13 @@ target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
 
 # Correctness tests (C++, plain asserts, run via ctest).
 enable_testing()
-add_executable(test_mmap_allocator tests/test_mmap_allocator.cpp)
-target_link_libraries(test_mmap_allocator PRIVATE
+add_executable(test_allocator tests/test_allocator.cpp)
+target_link_libraries(test_allocator PRIVATE
   mem_alloc
   GTest::gtest
   GTest::gtest_main)
 
-gtest_discover_tests(test_mmap_allocator)
+gtest_discover_tests(test_allocator)
 
 # Benchmarks (C++).
 add_executable(bench_mmap_allocator bench/bench_mmap_allocator.cpp)

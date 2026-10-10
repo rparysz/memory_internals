@@ -29,21 +29,26 @@ protected:
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(Backends,
-                         AllocatorParamTest,
-                         ::testing::Values(MEM_BACKEND_ID_MMAP, MEM_BACKEND_ID_FREELIST),
-                         [](const auto& info)
-                         {
-                           switch (info.param)
-                           {
-                             case MEM_BACKEND_ID_MMAP:
-                               return "mmap";
-                             case MEM_BACKEND_ID_FREELIST:
-                               return "freelist";
-                             default:
-                               return "unknown";
-                           }
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    Backends,
+    AllocatorParamTest,
+    ::testing::Values(MEM_BACKEND_ID_MMAP, MEM_BACKEND_ID_FREELIST_BESTFIT, MEM_BACKEND_ID_FREELIST_FIRSTFIT, MEM_BACKEND_ID_FREELIST_WORSTFIT),
+    [](const auto& info)
+    {
+      switch (info.param)
+      {
+        case MEM_BACKEND_ID_MMAP:
+          return "mmap";
+        case MEM_BACKEND_ID_FREELIST_FIRSTFIT:
+          return "freelist_first_fit";
+        case MEM_BACKEND_ID_FREELIST_BESTFIT:
+          return "freelist_best_fit";
+        case MEM_BACKEND_ID_FREELIST_WORSTFIT:
+          return "freelist_worst_fit";
+        default:
+          return "unknown";
+      }
+    });
 
 TEST_P(AllocatorParamTest, Roundtrip)
 {
@@ -185,7 +190,7 @@ protected:
 
   void SetUp() override
   {
-    mAllocator = mem_create(MEM_BACKEND_ID_FREELIST);
+    mAllocator = mem_create(MEM_BACKEND_ID_FREELIST_FIRSTFIT);
     ASSERT_NE(mAllocator, nullptr);
   }
 

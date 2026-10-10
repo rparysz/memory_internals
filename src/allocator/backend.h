@@ -1,57 +1,102 @@
 /**
- *
  * File: backend.h
- *
  * Author: Rafal Parysz
  * Date: Mon 28 Sep 2026
  *
- * @brief Interface for backend
+ * @brief Internal backend interface: the vtable every allocator strategy
+ *        implements, the stats it reports, shared alignment macros, and the
+ *        OS wrappers. The orchestrator (allocator.c) talks to backends only
+ *        through this; the public API is in mem/allocator.h.
  */
 
 #ifndef BACKEND_H
 #define BACKEND_H
 
+#include "mem/allocator.h"
 #include <stdalign.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+// ------------------------------------------------------------------------------------------------
+// Common constants and macro helpers
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Fundamental alignment every allocation must satisfy (16 on x86-64). */
 #define MEM_ALIGN alignof(max_align_t)
+/** @brief Round @p x up to a multiple of @p a (a must be a power of two). */
 #define MEM_ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 
+// ------------------------------------------------------------------------------------------------
+// Typedefs
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Backend-reported statistics. The orchestrator copies these into the
+ *        public mem_stats_t and adds its own fields (e.g. live_allocations).
+ */
 typedef struct
 {
-  size_t bytes_mapped;
-  size_t free_blocks;
-  size_t largest_free;
-  size_t total_free;
+  size_t bytes_mapped; ///< bytes the backend holds from the OS
+  size_t free_blocks;  ///< free blocks on the free list (0 for backends without one)
+  size_t largest_free; ///< largest single free block (bytes)
+  size_t total_free;   ///< total free bytes across all free blocks
 } backend_stats_t;
 
+/**
+ * @brief Vtable implemented by each backend (poor-man's polymorphism in C).
+ *        Every op takes the backend's opaque @c impl; none sees the handle.
+ */
 typedef struct
 {
-  void* (*create)(void);
-  void (*destroy)(void* impl);
-  void* (*alloc)(void* impl, size_t size);
-  size_t (*free)(void* impl, void* ptr);
-  size_t (*get_bytes_mapped)(const void*);
-  void (*get_stats)(void* impl, backend_stats_t* out);
+  void* (*create)(mem_backend_id_t id);                ///< build impl (self-configures from the id); NULL on failure
+  void (*destroy)(void* impl);                         ///< release impl and its memory
+  void* (*alloc)(void* impl, size_t size);             ///< allocate; returns user ptr or NULL
+  size_t (*free)(void* impl, void* ptr);               ///< free; returns the freed user size (0 if NULL/invalid)
+  size_t (*get_bytes_mapped)(const void*);             ///< O(1) bytes held from the OS
+  void (*get_stats)(void* impl, backend_stats_t* out); ///< fill a stats snapshot (may be O(n))
 } mem_backend_api_t;
 
+// ------------------------------------------------------------------------------------------------
+// Backend getters
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Get the mmap backend's vtable (static, immutable).
+ */
 const mem_backend_api_t* backend_get_mmap_api(void);
+
+/**
+ * @brief Get the free-list backend's vtable (static, immutable); serves all FREELIST_* policies.
+ */
 const mem_backend_api_t* backend_get_freelist_api(void);
 
+// ------------------------------------------------------------------------------------------------
+// Common inline helper functions
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief System page size in bytes.
+ */
 static inline size_t os_get_page_size(void)
 {
   return (size_t) sysconf(_SC_PAGESIZE);
 }
 
+/**
+ * @brief Map @p size anonymous read/write bytes from the kernel.
+ * @return the mapping, or NULL on failure (MAP_FAILED translated to NULL).
+ */
 static inline void* os_mmap(size_t size)
 {
   void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   return (p == MAP_FAILED) ? NULL : p;
 }
 
+/**
+ * @brief Unmap a region from os_mmap (NULL is a no-op).
+ */
 static inline void os_unmap(void* p, size_t size)
 {
   if (p)

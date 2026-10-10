@@ -62,6 +62,17 @@
 // ------------------------------------------------------------------------------------------------
 
 /**
+ * @brief
+ *
+ */
+typedef enum
+{
+  FREELIST_FIRST_FIT,
+  FREELIST_BEST_FIT,
+  FREELIST_WORST_FIT
+} freelist_policy_t;
+
+/**
  * @brief In-arena header at the start of every block. Layout is
  *        [block_t | payload | footer_t]; links are valid only while free.
  */
@@ -91,6 +102,7 @@ typedef struct
 {
   size_t arena_size;  ///< total mmap'd bytes (for munmap + bytes_mapped)
   block_t* free_head; ///< head of the doubly-linked free list (raw, not mangled)
+  freelist_policy_t policy;
 } freelist_impl_t;
 
 // ------------------------------------------------------------------------------------------------
@@ -298,7 +310,7 @@ static void list_push_front(freelist_impl_t* fl, block_t* b)
 
 /**
  * @brief Merge b with the next physical block if that neighbour is free.
- *
+ *_
  * @param fl the free-list state (the absorbed neighbour is unlinked from it).
  * @param b  the just-freed block; may grow to the right.
  *
@@ -355,6 +367,80 @@ static block_t* backward_coalesce(freelist_impl_t* fl, block_t* b)
 }
 
 // ------------------------------------------------------------------------------------------------
+// Placement policy
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Map a public backend id to the free-list placement policy it selects.
+ *        Any non-freelist / unknown id defaults to first-fit.
+ *
+ * @param id a MEM_BACKEND_ID_FREELIST_* value.
+ * @return the corresponding placement policy.
+ */
+static freelist_policy_t policy_from_id(mem_backend_id_t id)
+{
+  switch (id)
+  {
+    case MEM_BACKEND_ID_FREELIST_BESTFIT:
+      return FREELIST_BEST_FIT;
+    case MEM_BACKEND_ID_FREELIST_WORSTFIT:
+      return FREELIST_WORST_FIT;
+    default:
+      return FREELIST_FIRST_FIT;
+  }
+}
+
+/**
+ * @brief Find a free block of at least @p needed bytes, per fl's policy.
+ *
+ * - first-fit: the first block that fits (stops early, O(k)).
+ * - best-fit:  the smallest block that fits (full scan; tightest leftover).
+ * - worst-fit: the largest block that fits (full scan; biggest leftover).
+ *
+ * @param fl     the free-list state.
+ * @param needed total block size required (header + payload + footer).
+ * @return a suitable block, or NULL if none fits.
+ */
+static block_t* find_block(freelist_impl_t* fl, size_t needed)
+{
+  block_t *best = NULL, *b;
+
+  for (b = fl->free_head; b; b = get_next(b))
+  {
+    if (b->size < needed)
+    {
+      continue;
+    }
+
+    switch (fl->policy)
+    {
+      case FREELIST_FIRST_FIT:
+      {
+        return b;
+      }
+      case FREELIST_BEST_FIT:
+      {
+        if (!best || b->size < best->size)
+        {
+          best = b;
+        }
+        break;
+      }
+      case FREELIST_WORST_FIT:
+      {
+        if (!best || b->size > best->size)
+        {
+          best = b;
+        }
+        break;
+      }
+    }
+  }
+
+  return best;
+}
+
+// ------------------------------------------------------------------------------------------------
 // Backend API
 // ------------------------------------------------------------------------------------------------
 
@@ -364,7 +450,7 @@ static block_t* backward_coalesce(freelist_impl_t* fl, block_t* b)
  *
  * @return opaque impl pointer (the arena base), or NULL if the mmap failed.
  */
-static void* freelist_create(void)
+static void* freelist_create(mem_backend_id_t id)
 {
   block_t* first_block;
   freelist_impl_t* impl;
@@ -385,6 +471,7 @@ static void* freelist_create(void)
   impl = (freelist_impl_t*) raw_bytes;
   impl->arena_size = FREE_LIST_ARENA_SIZE;
   impl->free_head = first_block;
+  impl->policy = policy_from_id(id);
 
   return impl;
 }
@@ -458,12 +545,8 @@ static void* freelist_alloc(void* impl, size_t size)
   block_size_total = BLOCK_HEADER_SIZE + MEM_ALIGN_UP(size, MEM_ALIGN) + FOOTER_SIZE;
   rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN + FOOTER_SIZE;
 
-  // first-fit
-  cur = freelist_impl->free_head;
-  while (cur && cur->size < block_size_total)
-  {
-    cur = get_next(cur);
-  }
+  // Walk the list and find the suitable block
+  cur = find_block(freelist_impl, block_size_total);
 
   if (cur == NULL)
   {

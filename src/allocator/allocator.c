@@ -50,7 +50,9 @@ static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
   {
     case MEM_BACKEND_ID_MMAP:
       return backend_get_mmap_api();
-    case MEM_BACKEND_ID_FREELIST:
+    case MEM_BACKEND_ID_FREELIST_BESTFIT:
+    case MEM_BACKEND_ID_FREELIST_WORSTFIT:
+    case MEM_BACKEND_ID_FREELIST_FIRSTFIT:
       return backend_get_freelist_api();
   }
 
@@ -126,7 +128,7 @@ mem_allocator_t* mem_create(const mem_backend_id_t id)
     return NULL;
   }
 
-  backend_impl = backend_api->create();
+  backend_impl = backend_api->create(id);
 
   if (backend_impl == NULL)
   {
