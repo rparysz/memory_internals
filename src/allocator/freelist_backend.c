@@ -396,11 +396,11 @@ static void* freelist_create(void)
  */
 static void freelist_destroy(void* impl)
 {
-  freelist_impl_t* freelist_impl;
+  freelist_impl_t* freelist_impl = (freelist_impl_t*) impl;
 
-  if (impl == NULL)
+  if (!freelist_impl)
   {
-    LOG_ERR("given impl is NULL");
+    LOG_ERR("freelist_impl is NULL");
     return;
   }
 
@@ -440,13 +440,13 @@ static void freelist_destroy(void* impl)
  */
 static void* freelist_alloc(void* impl, size_t size)
 {
+  freelist_impl_t* freelist_impl = (freelist_impl_t*) impl;
   size_t block_size_total, rem_min_size;
   block_t *cur, *rem;
-  freelist_impl_t* freelist_impl;
 
-  if (impl == NULL)
+  if (!freelist_impl)
   {
-    LOG_ERR("given impl is NULL");
+    LOG_ERR("freelist_impl is NULL");
     return NULL;
   }
 
@@ -455,7 +455,6 @@ static void* freelist_alloc(void* impl, size_t size)
     return NULL;
   }
 
-  freelist_impl = (freelist_impl_t*) impl;
   block_size_total = BLOCK_HEADER_SIZE + MEM_ALIGN_UP(size, MEM_ALIGN) + FOOTER_SIZE;
   rem_min_size = BLOCK_HEADER_SIZE + MEM_ALIGN + FOOTER_SIZE;
 
@@ -518,17 +517,15 @@ static void* freelist_alloc(void* impl, size_t size)
  */
 static size_t freelist_free(void* impl, void* ptr)
 {
-  freelist_impl_t* freelist_impl;
+  freelist_impl_t* freelist_impl = (freelist_impl_t*) impl;
   block_t* block;
   size_t user_size;
 
-  if (impl == NULL)
+  if (!freelist_impl)
   {
-    LOG_ERR("given impl is NULL");
+    LOG_ERR("given freelist_impl is NULL");
     return 0;
   }
-
-  freelist_impl = (freelist_impl_t*) impl;
 
   if (ptr == NULL)
   {
@@ -559,6 +556,40 @@ static size_t freelist_free(void* impl, void* ptr)
   return user_size;
 }
 
+static void freelist_get_stats(void* impl, backend_stats_t* out_stats)
+{
+  freelist_impl_t* freelist_impl = (freelist_impl_t*) impl;
+  block_t* block;
+  size_t payload_size;
+
+  if (!freelist_impl)
+  {
+    LOG_ERR("given freelist_impl is NULL");
+    return;
+  }
+
+  if (!out_stats)
+  {
+    LOG_ERR("out_stats is NULL");
+    return;
+  }
+
+  *out_stats = (backend_stats_t){0};
+  out_stats->bytes_mapped = freelist_impl->arena_size;
+
+  for (block = freelist_impl->free_head; block; block = get_next(block))
+  {
+    payload_size = block->size - BLOCK_HEADER_SIZE - FOOTER_SIZE;
+    out_stats->free_blocks++;
+    out_stats->total_free += payload_size;
+
+    if (payload_size > out_stats->largest_free)
+    {
+      out_stats->largest_free = payload_size;
+    }
+  }
+}
+
 /**
  * @brief Bytes this allocator holds from the OS = the fixed arena size
  *        (mapped once at create; constant for the allocator's life).
@@ -567,13 +598,15 @@ static size_t freelist_free(void* impl, void* ptr)
  */
 static size_t freelist_bytes_mapped(const void* impl)
 {
-  if (impl == NULL)
+  freelist_impl_t* freelist_impl = (freelist_impl_t*) impl;
+
+  if (!freelist_impl)
   {
-    LOG_ERR("given impl is NULL");
+    LOG_ERR("given freelist_impl is NULL");
     return 0;
   }
 
-  return ((const freelist_impl_t*) impl)->arena_size;
+  return freelist_impl->arena_size;
 }
 
 /**
@@ -586,6 +619,7 @@ const mem_backend_api_t* backend_get_freelist_api(void)
       .destroy = &freelist_destroy,
       .alloc = &freelist_alloc,
       .free = &freelist_free,
+      .get_stats = &freelist_get_stats,
       .get_bytes_mapped = &freelist_bytes_mapped,
   };
 

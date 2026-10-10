@@ -18,7 +18,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-struct allocator_t
+struct mem_allocator_t
 {
   const mem_backend_api_t* backend_api;
   void* impl;
@@ -32,8 +32,8 @@ typedef struct allocator_free_slot
 } allocator_free_slot_t;
 
 #define SLOT_AT(ptr) ((allocator_free_slot_t*) (ptr))
-#define ALLOCATOR_HANDLE_ALIGN _Alignof(allocator_t)
-#define ALLOCATOR_HANDLE_SIZE ((sizeof(allocator_t) + ALLOCATOR_HANDLE_ALIGN - 1) & ~(ALLOCATOR_HANDLE_ALIGN - 1))
+#define ALLOCATOR_HANDLE_ALIGN _Alignof(mem_allocator_t)
+#define ALLOCATOR_HANDLE_SIZE ((sizeof(mem_allocator_t) + ALLOCATOR_HANDLE_ALIGN - 1) & ~(ALLOCATOR_HANDLE_ALIGN - 1))
 _Static_assert(ALLOCATOR_HANDLE_SIZE >= sizeof(allocator_free_slot_t), "ALLOCATOR_HANDLE_SIZE is too small");
 
 typedef struct
@@ -83,7 +83,7 @@ static bool allocator_pool_init(void)
   return true;
 }
 
-static allocator_t* allocate_handle(void)
+static mem_allocator_t* allocate_handle(void)
 {
   allocator_free_slot_t* free_slot;
 
@@ -104,20 +104,20 @@ static allocator_t* allocate_handle(void)
   free_slot = g_allocator_pool.free_head;
   g_allocator_pool.free_head = free_slot->next;
 
-  return (allocator_t*) free_slot;
+  return (mem_allocator_t*) free_slot;
 }
 
-static void free_handle(allocator_t* a)
+static void free_handle(mem_allocator_t* a)
 {
   allocator_free_slot_t* s = (allocator_free_slot_t*) a;
   s->next = g_allocator_pool.free_head;
   g_allocator_pool.free_head = s;
 }
 
-allocator_t* mem_create(const mem_backend_id_t id)
+mem_allocator_t* mem_create(const mem_backend_id_t id)
 {
   void* backend_impl = NULL;
-  allocator_t* a = NULL;
+  mem_allocator_t* a = NULL;
   const mem_backend_api_t* backend_api = get_backend_for(id);
 
   if (backend_api == NULL)
@@ -150,7 +150,7 @@ allocator_t* mem_create(const mem_backend_id_t id)
   return a;
 }
 
-void mem_destroy(allocator_t* a)
+void mem_destroy(mem_allocator_t* a)
 {
   if (a == NULL)
   {
@@ -161,8 +161,10 @@ void mem_destroy(allocator_t* a)
   free_handle(a);
 }
 
-void* mem_alloc(allocator_t* a, size_t size)
+void* mem_alloc(mem_allocator_t* a, size_t size)
 {
+  void* p;
+
   if (a == NULL)
   {
     LOG_ERR("Given allocator handle is NULL");
@@ -174,7 +176,7 @@ void* mem_alloc(allocator_t* a, size_t size)
     return NULL;
   }
 
-  void* p = a->backend_api->alloc(a->impl, size);
+  p = a->backend_api->alloc(a->impl, size);
 
   if (p == NULL)
   {
@@ -188,7 +190,7 @@ void* mem_alloc(allocator_t* a, size_t size)
   return p;
 }
 
-void mem_free(allocator_t* a, void* ptr)
+void mem_free(mem_allocator_t* a, void* ptr)
 {
   size_t n;
 
@@ -207,7 +209,33 @@ void mem_free(allocator_t* a, void* ptr)
   }
 }
 
-size_t mem_live_allocations(const allocator_t* a)
+void mem_get_stats(mem_allocator_t* a, mem_stats_t* out_stats)
+{
+  backend_stats_t bs = {0};
+
+  if (a == NULL)
+  {
+    LOG_ERR("Given allocator handle is NULL");
+    return;
+  }
+
+  if (out_stats == NULL)
+  {
+    LOG_ERR("Given out_status pointer is NULL");
+    return;
+  }
+
+  a->backend_api->get_stats(a->impl, &bs);
+
+  *out_stats = (mem_stats_t){0};
+  out_stats->live_allocations = a->mem_allocations;
+  out_stats->bytes_mapped = bs.bytes_mapped;
+  out_stats->free_blocks = bs.free_blocks;
+  out_stats->largest_free = bs.largest_free;
+  out_stats->total_free = bs.total_free;
+}
+
+size_t mem_live_allocations(const mem_allocator_t* a)
 {
   if (a == NULL)
   {
@@ -218,7 +246,7 @@ size_t mem_live_allocations(const allocator_t* a)
   return a->mem_allocations;
 }
 
-size_t mem_bytes_mapped(const allocator_t* a)
+size_t mem_bytes_mapped(const mem_allocator_t* a)
 {
   if (a == NULL)
   {

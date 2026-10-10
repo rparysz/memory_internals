@@ -19,16 +19,26 @@ extern "C"
 #endif
 
 /**
- * @typedef allocator_t
- * @brief [TODO:description]
- *
+ * @brief Opaque allocator handle. Created with mem_create(), released with
+ *        mem_destroy(); the concrete layout is private to allocator.c.
  */
-typedef struct allocator_t allocator_t;
+typedef struct mem_allocator_t mem_allocator_t;
 
 /**
- * @typedef allocator_backend_id_t
- * @brief [TODO:description]
- *
+ * @brief Free-space statistics (see mem_get_stats). Fragmentation ratio can be
+ *        derived as 1 - largest_free / total_free.
+ */
+typedef struct
+{
+  size_t free_blocks;
+  size_t largest_free;
+  size_t total_free;
+  size_t live_allocations;
+  size_t bytes_mapped;
+} mem_stats_t;
+
+/**
+ * @brief Selects which backend strategy mem_create() instantiates.
  */
 typedef enum
 {
@@ -37,53 +47,68 @@ typedef enum
 } mem_backend_id_t;
 
 /**
- * @brief [TODO:description]
+ * @brief Create an allocator backed by the given strategy.
  *
- * @return [TODO:return]
+ * @param id which backend to instantiate.
+ * @return a new allocator handle, or NULL on failure.
  */
-allocator_t* mem_create(const mem_backend_id_t id);
+mem_allocator_t* mem_create(const mem_backend_id_t id);
 
 /**
- * @brief [TODO:description]
+ * @brief Destroy an allocator and return all its memory to the OS.
  *
- * @param a [TODO:parameter]
+ * @param a the allocator (NULL is a no-op).
  */
-void mem_destroy(allocator_t* a);
+void mem_destroy(mem_allocator_t* a);
 
 /**
- * @brief [TODO:description]
+ * @brief Allocate at least @p size bytes, aligned for any fundamental type.
  *
- * @param a [TODO:parameter]
- * @param size [TODO:parameter]
+ * @param a    the allocator.
+ * @param size bytes requested (0 returns NULL).
+ * @return pointer to the memory, or NULL on failure.
  */
-void* mem_alloc(allocator_t* a, size_t size);
+void* mem_alloc(mem_allocator_t* a, size_t size);
 
 /**
- * @brief [TODO:description]
+ * @brief Release a block previously returned by mem_alloc() on @p a.
  *
- * @param a [TODO:parameter]
- * @param ptr [TODO:parameter]
+ * @param a   the allocator.
+ * @param ptr the block to free (NULL is a no-op).
  */
-void mem_free(allocator_t* a, void* ptr);
+void mem_free(mem_allocator_t* a, void* ptr);
 
 /**
- * @brief [TODO:description]
+ * @brief Fill a full statistics snapshot for the allocator (live counts, mapped
+ *        bytes, and free-list fragmentation). The free-list fields require an
+ *        O(n) walk, so prefer mem_live_allocations()/mem_bytes_mapped() when you
+ *        only need those single O(1) values.
  *
- * @param a [TODO:parameter]
- * @return [TODO:return]
+ * @param a         the allocator.
+ * @param out_stats destination; filled on return (untouched if @p a is NULL).
  */
-size_t mem_live_allocations(const allocator_t* a);
+void mem_get_stats(mem_allocator_t* a, mem_stats_t* out_stats);
 
 /**
- * @brief [TODO:description]
+ * @brief Number of allocations currently live (allocated but not yet freed).
  *
- * @param a [TODO:parameter]
- * @return [TODO:return]
+ * @param a the allocator.
+ * @return the live allocation count.
  */
-size_t mem_bytes_mapped(const allocator_t* a);
+size_t mem_live_allocations(const mem_allocator_t* a);
+
+/**
+ * @brief Bytes currently held from the OS. Strategy-specific: the mmap backend
+ *        tracks the page-rounded footprint per allocation; the freelist backend
+ *        reports its fixed arena size.
+ *
+ * @param a the allocator.
+ * @return mapped bytes.
+ */
+size_t mem_bytes_mapped(const mem_allocator_t* a);
 
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
 
-#endif /* MEM_ALLOCATOR_H */
+#endif /* ALLOCATOR_H */

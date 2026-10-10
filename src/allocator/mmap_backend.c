@@ -121,6 +121,25 @@ static size_t mmap_free(void* impl, void* ptr)
   return user_size;
 }
 
+static void mmap_get_stats(void* impl, backend_stats_t* out_stats)
+{
+  mmap_impl_t* mmap_impl = (mmap_impl_t*) impl;
+
+  if (!mmap_impl)
+  {
+    LOG_ERR("mmap_impl is NULL");
+    return;
+  }
+
+  if (!out_stats)
+  {
+    LOG_ERR("out_stats is NULL");
+    return;
+  }
+
+  out_stats->bytes_mapped = mmap_impl->bytes_mapped;
+}
+
 static size_t mmap_bytes_mapped(const void* impl)
 {
   mmap_impl_t* mmap_impl = (mmap_impl_t*) impl;
@@ -141,6 +160,7 @@ const mem_backend_api_t* backend_get_mmap_api(void)
       .destroy = &mmap_destroy,
       .alloc = &mmap_alloc,
       .free = &mmap_free,
+      .get_stats = &mmap_get_stats,
       .get_bytes_mapped = &mmap_bytes_mapped,
   };
 

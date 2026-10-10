@@ -14,7 +14,7 @@
 class AllocatorParamTest : public ::testing::TestWithParam<mem_backend_id_t>
 {
 protected:
-  allocator_t* mAllocator = nullptr;
+  mem_allocator_t* mAllocator = nullptr;
 
   void SetUp() override
   {
@@ -124,7 +124,7 @@ TEST_P(AllocatorParamTest, ManyIndependentBlocks)
 class MmapAllocator : public ::testing::Test
 {
 protected:
-  allocator_t* mAllocator = nullptr;
+  mem_allocator_t* mAllocator = nullptr;
 
   void SetUp() override
   {
@@ -181,7 +181,7 @@ TEST_F(MmapAllocator, MultiPage)
 class FreelistAllocator : public ::testing::Test
 {
 protected:
-  allocator_t* mAllocator = nullptr;
+  mem_allocator_t* mAllocator = nullptr;
 
   void SetUp() override
   {
@@ -261,4 +261,18 @@ TEST_F(FreelistAllocator, BackwardCoalesce)
   void* big = mem_alloc(mAllocator, 180);
   EXPECT_EQ(big, a) << "a+b did not coalesce";
   mem_free(mAllocator, big);
+}
+
+TEST_F(FreelistAllocator, CoalesceReducesFreeBlocks)
+{
+  mem_stats_t before, after;
+  mem_get_stats(mAllocator, &before); // 1 big free block
+
+  void* a = mem_alloc(mAllocator, 100);
+  void* b = mem_alloc(mAllocator, 100);
+  mem_free(mAllocator, b);
+  mem_free(mAllocator, a); // a+b should merge
+
+  mem_get_stats(mAllocator, &after);
+  EXPECT_EQ(after.free_blocks, before.free_blocks) << "freed blocks did not coalesce back into the arena";
 }

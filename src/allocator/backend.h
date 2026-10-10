@@ -22,11 +22,20 @@
 
 typedef struct
 {
+  size_t bytes_mapped;
+  size_t free_blocks;
+  size_t largest_free;
+  size_t total_free;
+} backend_stats_t;
+
+typedef struct
+{
   void* (*create)(void);
   void (*destroy)(void* impl);
   void* (*alloc)(void* impl, size_t size);
   size_t (*free)(void* impl, void* ptr);
   size_t (*get_bytes_mapped)(const void*);
+  void (*get_stats)(void* impl, backend_stats_t* out);
 } mem_backend_api_t;
 
 const mem_backend_api_t* backend_get_mmap_api(void);
