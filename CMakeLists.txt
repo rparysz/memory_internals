@@ -47,9 +47,9 @@ target_link_libraries(test_allocator PRIVATE
   GTest::gtest
   GTest::gtest_main)
 
+# Fragmentation comparison accross placement policies
+add_executable(fragmentation bench/fragmentation.cpp)
+target_link_libraries(fragmentation PRIVATE mem_alloc)
+
 gtest_discover_tests(test_allocator)
 
-# Benchmarks (C++).
-add_executable(bench_mmap_allocator bench/bench_mmap_allocator.cpp)
-target_link_libraries(bench_mmap_allocator PRIVATE
-                      mem_alloc benchmark::benchmark)

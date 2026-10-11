@@ -182,7 +182,6 @@ void* mem_alloc(mem_allocator_t* a, size_t size)
 
   if (p == NULL)
   {
-    LOG_ERR("Backend failed to allocate");
     return NULL;
   }
 

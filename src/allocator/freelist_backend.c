@@ -404,6 +404,8 @@ static freelist_policy_t policy_from_id(mem_backend_id_t id)
 static block_t* find_block(freelist_impl_t* fl, size_t needed)
 {
   block_t *best = NULL, *b;
+  freelist_policy_t policy = fl->policy;
+  size_t best_size = (policy == FREELIST_WORST_FIT) ? 0 : SIZE_MAX;
 
   for (b = fl->free_head; b; b = get_next(b))
   {
@@ -412,7 +414,7 @@ static block_t* find_block(freelist_impl_t* fl, size_t needed)
       continue;
     }
 
-    switch (fl->policy)
+    switch (policy)
     {
       case FREELIST_FIRST_FIT:
       {
@@ -420,17 +422,19 @@ static block_t* find_block(freelist_impl_t* fl, size_t needed)
       }
       case FREELIST_BEST_FIT:
       {
-        if (!best || b->size < best->size)
+        if (b->size < best_size)
         {
           best = b;
+          best_size = b->size;
         }
         break;
       }
       case FREELIST_WORST_FIT:
       {
-        if (!best || b->size > best->size)
+        if (b->size > best_size)
         {
           best = b;
+          best_size = b->size;
         }
         break;
       }
