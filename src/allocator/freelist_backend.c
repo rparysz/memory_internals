@@ -52,6 +52,7 @@
 
 #include "backend.h"
 #include "log.h"
+#include "mem/allocator.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -62,14 +63,19 @@
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief
- *
+ * @brief Placement policy: how find_block picks which free block to carve.
+ *        first  = first that fits (scan from head, stop early);
+ *        best   = smallest that fits (full scan, tightest leftover);
+ *        worst  = largest that fits (full scan, biggest leftover);
+ *        next   = first that fits, but resume from the last search position
+ *                 (the rover) instead of the head — see find_next_fit.
  */
 typedef enum
 {
   FREELIST_FIRST_FIT,
   FREELIST_BEST_FIT,
-  FREELIST_WORST_FIT
+  FREELIST_WORST_FIT,
+  FREELIST_NEXT_FIT,
 } freelist_policy_t;
 
 /**
@@ -102,6 +108,7 @@ typedef struct
 {
   size_t arena_size;  ///< total mmap'd bytes (for munmap + bytes_mapped)
   block_t* free_head; ///< head of the doubly-linked free list (raw, not mangled)
+  block_t* rover;     ///< next-fit resume point; INVARIANT: on the free list, or NULL
   freelist_policy_t policy;
 } freelist_impl_t;
 
@@ -256,6 +263,14 @@ static void list_replace(freelist_impl_t* fl, block_t* old, block_t* new)
  *
  * bprev == NULL => b was the head (free_head moves to bnext);
  * bnext == NULL => b was the tail.
+ *
+ * Rover fix-up: fl->rover caches a position in this list for next-fit, so
+ * removing the block it points at would leave it dangling (the next search would
+ * walk from an off-list node). As the single choke point for removal — alloc's
+ * no-split path AND both coalesce directions all funnel here — this is the one
+ * place to repair it: if b is the rover, slide the rover to bnext (its successor
+ * in scan order; NULL => next search restarts at the head). Keeps the invariant
+ * "rover is on the free list, or NULL".
  */
 static void list_unlink(freelist_impl_t* fl, block_t* b)
 {
@@ -274,6 +289,11 @@ static void list_unlink(freelist_impl_t* fl, block_t* b)
   if (bnext)
   {
     set_prev(bnext, bprev);
+  }
+
+  if (fl->rover == b)
+  {
+    fl->rover = bnext; // keep the next-fit rover on the list
   }
 }
 
@@ -385,9 +405,64 @@ static freelist_policy_t policy_from_id(mem_backend_id_t id)
       return FREELIST_BEST_FIT;
     case MEM_BACKEND_ID_FREELIST_WORSTFIT:
       return FREELIST_WORST_FIT;
+    case MEM_BACKEND_ID_FREELIST_NEXTFIT:
+      return FREELIST_NEXT_FIT;
     default:
       return FREELIST_FIRST_FIT;
   }
+}
+
+/**
+ * @brief Next-fit search: first block that fits, but starting from the rover
+ *        (where the previous search stopped) instead of the head. The scan
+ *        order is circular; a linear list fakes the circle with two passes.
+ *
+ *   phase 1:  rover ------------------> tail
+ *   phase 2:  head --> rover (exclusive)          (the wrap)
+ *
+ * Together they visit every block once in circular order from the rover. The
+ * `b != start` guard ends phase 2 at the rover, so no block is scanned twice
+ * and the loop can't spin.
+ *
+ * On a hit, the rover is advanced to get_next(hit) — i.e. PAST the block we are
+ * about to hand out (the caller will remove it), so the next search resumes at a
+ * block still on the list. This is also why only list_unlink (never
+ * list_replace) needs the rover fix-up: the rover is never the returned block
+ * itself.
+ *
+ * Edge cases fall out for free: rover == NULL (first call, or we handed out the
+ * tail last time) => start at head, phase 2 skipped => behaves as plain
+ * first-fit until the rover is set again.
+ *
+ * @param fl     the free-list state (fl->rover is read and updated).
+ * @param needed total block size required (header + payload + footer).
+ * @return a suitable block, or NULL if none fits.
+ */
+static block_t* find_next_fit(freelist_impl_t* fl, size_t needed)
+{
+  block_t* start = fl->rover ? fl->rover : fl->free_head;
+
+  // phase 1: rover -> tail
+  for (block_t* b = start; b; b = get_next(b))
+  {
+    if (b->size >= needed)
+    {
+      fl->rover = get_next(b);
+      return b;
+    }
+  }
+
+  // phase 2: head -> rover (exclusive), the wrap
+  for (block_t* b = fl->free_head; b && b != start; b = get_next(b))
+  {
+    if (b->size >= needed)
+    {
+      fl->rover = get_next(b);
+      return b;
+    }
+  }
+
+  return NULL;
 }
 
 /**
@@ -396,6 +471,7 @@ static freelist_policy_t policy_from_id(mem_backend_id_t id)
  * - first-fit: the first block that fits (stops early, O(k)).
  * - best-fit:  the smallest block that fits (full scan; tightest leftover).
  * - worst-fit: the largest block that fits (full scan; biggest leftover).
+ * - next-fit:  delegated to find_next_fit (resume from the rover, not the head).
  *
  * @param fl     the free-list state.
  * @param needed total block size required (header + payload + footer).
@@ -406,6 +482,11 @@ static block_t* find_block(freelist_impl_t* fl, size_t needed)
   block_t *best = NULL, *b;
   freelist_policy_t policy = fl->policy;
   size_t best_size = (policy == FREELIST_WORST_FIT) ? 0 : SIZE_MAX;
+
+  if (policy == FREELIST_NEXT_FIT)
+  {
+    return find_next_fit(fl, needed);
+  }
 
   for (b = fl->free_head; b; b = get_next(b))
   {
@@ -438,6 +519,8 @@ static block_t* find_block(freelist_impl_t* fl, size_t needed)
         }
         break;
       }
+      default:
+        return NULL;
     }
   }
 
@@ -475,6 +558,7 @@ static void* freelist_create(mem_backend_id_t id)
   impl = (freelist_impl_t*) raw_bytes;
   impl->arena_size = FREE_LIST_ARENA_SIZE;
   impl->free_head = first_block;
+  impl->rover = NULL;
   impl->policy = policy_from_id(id);
 
   return impl;

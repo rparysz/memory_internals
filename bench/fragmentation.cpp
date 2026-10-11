@@ -90,7 +90,8 @@ int main()
 
   std::vector<policy_t> policies = {{"first-fit", MEM_BACKEND_ID_FREELIST_FIRSTFIT},
                                     {"best-fit", MEM_BACKEND_ID_FREELIST_BESTFIT},
-                                    {"worst-fit", MEM_BACKEND_ID_FREELIST_WORSTFIT}};
+                                    {"worst-fit", MEM_BACKEND_ID_FREELIST_WORSTFIT},
+                                    {"next-fit", MEM_BACKEND_ID_FREELIST_NEXTFIT}};
 
   std::print("{:<10} {:>12} {:>14} {:>12} {:>8}\n", "policy", "free_blocks", "largest_free", "total_free", "frag");
 

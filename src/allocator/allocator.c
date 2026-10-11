@@ -1,11 +1,33 @@
 /**
- *
  * File: allocator.c
- *
  * Author: Rafal Parysz
  * Date: Mon 28 Sep 2026
  *
- * @brief Implementation of allocator
+ * @brief The orchestrator: the public mem_* API layer over a pluggable backend.
+ *        It owns two things the backends never see — the allocator handle (carved
+ *        from a private slab pool, not malloc'd) and the API-level accounting
+ *        (live count + bytes requested). Everything strategy-specific (how memory
+ *        is actually carved) is delegated through a vtable to the chosen backend.
+ *
+ *   caller
+ *     |  mem_create(id) / mem_alloc / mem_free / mem_get_stats
+ *     v
+ *   +-----------------------------------------------------------+
+ *   | allocator.c (this file)                                   |
+ *   |   mem_allocator_t { backend_api, impl, counters }         |
+ *   |   handle pool  (one mmap'd page, slab of handle slots)    |
+ *   +-----------------------------------------------------------+
+ *     |  backend_api->alloc(impl, size)   (vtable dispatch)
+ *     v
+ *   +-----------------------------------------------------------+
+ *   | a backend: mmap_backend.c / freelist_backend.c            |
+ *   |   owns `impl` (its own private state) + bytes_mapped       |
+ *   +-----------------------------------------------------------+
+ *
+ * Ownership split: the backend owns bytes_mapped (strategy-specific); the
+ * orchestrator owns live_allocations + bytes_allocated (pure API arithmetic) and
+ * is the SOLE writer of the public mem_stats_t (see mem_get_stats). Backends get
+ * only their opaque `impl`, never this handle.
  */
 
 #include "mem/allocator.h"
@@ -18,6 +40,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+// ------------------------------------------------------------------------------------------------
+// Types
+// ------------------------------------------------------------------------------------------------
+
+/** @brief The allocator handle (opaque to callers). Binds a backend vtable to its
+ *         private state and carries the API-level counters. */
 struct mem_allocator_t
 {
   const mem_backend_api_t* backend_api;
@@ -26,24 +54,57 @@ struct mem_allocator_t
   size_t bytes_allocated;
 };
 
+/**
+ * @brief Free-slot link, overlaid on a handle's own storage while it is free.
+ *
+ * A free handle slot holds no live mem_allocator_t, so we reuse its bytes to
+ * thread an intrusive free list — no separate metadata. The _Static_assert below
+ * guarantees a slot is large enough to hold this link.
+ */
 typedef struct allocator_free_slot
 {
-  struct allocator_free_slot* next;
+  struct allocator_free_slot* next; ///< next free slot, or NULL at the tail
 } allocator_free_slot_t;
 
-#define SLOT_AT(ptr) ((allocator_free_slot_t*) (ptr))
-#define ALLOCATOR_HANDLE_ALIGN _Alignof(mem_allocator_t)
-#define ALLOCATOR_HANDLE_SIZE ((sizeof(mem_allocator_t) + ALLOCATOR_HANDLE_ALIGN - 1) & ~(ALLOCATOR_HANDLE_ALIGN - 1))
-_Static_assert(ALLOCATOR_HANDLE_SIZE >= sizeof(allocator_free_slot_t), "ALLOCATOR_HANDLE_SIZE is too small");
-
+/** @brief The handle pool: one mmap'd page sliced into handle-sized slots, with a
+ *         LIFO free list threaded through the free ones (a tiny slab allocator). */
 typedef struct
 {
-  void* page;
-  allocator_free_slot_t* free_head;
+  void* page;                       ///< the mmap'd backing page (NULL until first use)
+  allocator_free_slot_t* free_head; ///< head of the free-slot list
 } allocator_pool_t;
 
+// ------------------------------------------------------------------------------------------------
+// Constants
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Reinterpret a raw slot address as a free-list link. */
+#define SLOT_AT(ptr) ((allocator_free_slot_t*) (ptr))
+/** @brief Alignment a handle slot must satisfy. */
+#define ALLOCATOR_HANDLE_ALIGN _Alignof(mem_allocator_t)
+
+/** @brief Per-slot stride: sizeof(handle) rounded up to the handle's alignment, so
+ *         every slot in the page starts aligned. */
+#define ALLOCATOR_HANDLE_SIZE MEM_ALIGN_UP(sizeof(mem_allocator_t), ALLOCATOR_HANDLE_ALIGN)
+_Static_assert(ALLOCATOR_HANDLE_SIZE >= sizeof(allocator_free_slot_t), "ALLOCATOR_HANDLE_SIZE is too small");
+
+// ------------------------------------------------------------------------------------------------
+// Instances
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Process-wide handle pool, lazily initialised on first mem_create. */
 static allocator_pool_t g_allocator_pool = {0};
 
+// ------------------------------------------------------------------------------------------------
+// Backend dispatch
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Map a public backend id to its vtable. All FREELIST_* ids share one
+ *        vtable (the freelist backend self-configures its policy from the id in
+ *        create); MMAP has its own.
+ * @return the backend's static vtable, or NULL for an unknown id.
+ */
 static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
 {
   switch (id)
@@ -53,12 +114,22 @@ static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
     case MEM_BACKEND_ID_FREELIST_BESTFIT:
     case MEM_BACKEND_ID_FREELIST_WORSTFIT:
     case MEM_BACKEND_ID_FREELIST_FIRSTFIT:
+    case MEM_BACKEND_ID_FREELIST_NEXTFIT:
       return backend_get_freelist_api();
   }
 
   return NULL;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Handle pool (slab allocator)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Map one page and carve it into handle slots, eagerly threading them all
+ *        onto the free list (slot 0 -> slot 1 -> ... -> NULL).
+ * @return true on success, false if the mmap failed.
+ */
 static bool allocator_pool_init(void)
 {
   size_t page_size = os_get_page_size();
@@ -74,6 +145,8 @@ static bool allocator_pool_init(void)
   base = (char*) g_allocator_pool.page;
   last = base + (n - 1) * ALLOCATOR_HANDLE_SIZE;
 
+  // Link each slot to the next; the loop stops at the last slot so it can be
+  // NULL-terminated below (writing past `last` would run off the page).
   for (p = base; p < last; p += ALLOCATOR_HANDLE_SIZE)
   {
     SLOT_AT(p)->next = SLOT_AT(p + ALLOCATOR_HANDLE_SIZE);
@@ -85,6 +158,11 @@ static bool allocator_pool_init(void)
   return true;
 }
 
+/**
+ * @brief Pop a handle slot off the pool's free list (lazy-init the pool first).
+ * @return an uninitialised handle, or NULL if the mmap failed or the pool is
+ *         exhausted (every slot handed out).
+ */
 static mem_allocator_t* allocate_handle(void)
 {
   allocator_free_slot_t* free_slot;
@@ -109,12 +187,20 @@ static mem_allocator_t* allocate_handle(void)
   return (mem_allocator_t*) free_slot;
 }
 
+/**
+ * @brief Return a handle slot to the pool by pushing it onto the free list.
+ *        Reuses the slot's own bytes as the link (the handle is dead by now).
+ */
 static void free_handle(mem_allocator_t* a)
 {
   allocator_free_slot_t* s = (allocator_free_slot_t*) a;
   s->next = g_allocator_pool.free_head;
   g_allocator_pool.free_head = s;
 }
+
+// ------------------------------------------------------------------------------------------------
+// Public API
+// ------------------------------------------------------------------------------------------------
 
 mem_allocator_t* mem_create(const mem_backend_id_t id)
 {
