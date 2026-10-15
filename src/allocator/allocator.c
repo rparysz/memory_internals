@@ -116,6 +116,8 @@ static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
     case MEM_BACKEND_ID_FREELIST_FIRSTFIT:
     case MEM_BACKEND_ID_FREELIST_NEXTFIT:
       return backend_get_freelist_api();
+    case MEM_BACKEND_ID_BUDDY:
+      return backend_get_buddy_api();
   }
 
   return NULL;

@@ -72,6 +72,11 @@ const mem_backend_api_t* backend_get_mmap_api(void);
  */
 const mem_backend_api_t* backend_get_freelist_api(void);
 
+/**
+ * @brief Get the buddy backend's vtable (static, immutable).
+ */
+const mem_backend_api_t* backend_get_buddy_api(void);
+
 // ------------------------------------------------------------------------------------------------
 // Common inline helper functions
 // ------------------------------------------------------------------------------------------------
