@@ -136,6 +136,14 @@ _Static_assert(IMPL_SIZE % MEM_ALIGN == 0, "impl_size must be max-aligned");
 // Pointer safety (safe-linking)
 // ------------------------------------------------------------------------------------------------
 
+/**
+ * @brief Mangle/demangle a link: XOR the pointer with the page number of the
+ *        field that stores it. Self-inverse, so the same call both hides and
+ *        reveals.
+ * @param field_addr address of the link field being read or written (its page
+ *        number >> 12 is the key).
+ * @param ptr the raw pointer to hide, or the stored value to reveal.
+ */
 static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
 {
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
