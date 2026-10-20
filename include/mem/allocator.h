@@ -35,6 +35,8 @@ typedef struct
   size_t total_free;
   size_t live_allocations;
   size_t bytes_mapped;
+  size_t bytes_requested; ///< sum of live requested sizes (what callers asked for)
+  size_t bytes_in_use;    ///< sum of live block sizes handed out (requested + internal waste)
 } mem_stats_t;
 
 /**

@@ -190,7 +190,7 @@ static void mmap_get_stats(void* impl, backend_stats_t* out_stats)
     return;
   }
 
-  out_stats->bytes_mapped = mmap_impl->bytes_mapped;
+  out_stats->bytes_mapped = out_stats->bytes_in_use = mmap_impl->bytes_mapped;
 }
 
 /** @brief O(1) bytes currently held from the OS. */

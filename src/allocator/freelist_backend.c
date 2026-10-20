@@ -106,9 +106,10 @@ typedef struct
  */
 typedef struct
 {
-  size_t arena_size;  ///< total mmap'd bytes (for munmap + bytes_mapped)
-  block_t* free_head; ///< head of the doubly-linked free list (raw, not mangled)
-  block_t* rover;     ///< next-fit resume point; INVARIANT: on the free list, or NULL
+  size_t arena_size;   ///< total mmap'd bytes (for munmap + bytes_mapped)
+  size_t bytes_in_use; ///< Bytes in use
+  block_t* free_head;  ///< head of the doubly-linked free list (raw, not mangled)
+  block_t* rover;      ///< next-fit resume point; INVARIANT: on the free list, or NULL
   freelist_policy_t policy;
 } freelist_impl_t;
 
@@ -668,6 +669,8 @@ static void* freelist_alloc(void* impl, size_t size)
   cur->user_size = size;
   cur->magic = BLOCK_MAGIC(cur);
 
+  freelist_impl->bytes_in_use += cur->size;
+
   return payload_of(cur);
 }
 
@@ -727,6 +730,8 @@ static size_t freelist_free(void* impl, void* ptr)
 
   user_size = block->user_size;
 
+  freelist_impl->bytes_in_use -= block->size;
+
   forward_coalesce(freelist_impl, block);
   block = backward_coalesce(freelist_impl, block);
 
@@ -755,6 +760,7 @@ static void freelist_get_stats(void* impl, backend_stats_t* out_stats)
 
   *out_stats = (backend_stats_t){0};
   out_stats->bytes_mapped = freelist_impl->arena_size;
+  out_stats->bytes_in_use = freelist_impl->bytes_in_use;
 
   for (block = freelist_impl->free_head; block; block = get_next(block))
   {

@@ -25,7 +25,7 @@
  *   +-----------------------------------------------------------+
  *
  * Ownership split: the backend owns bytes_mapped (strategy-specific); the
- * orchestrator owns live_allocations + bytes_allocated (pure API arithmetic) and
+ * orchestrator owns live_allocations + bytes_requested (pure API arithmetic) and
  * is the SOLE writer of the public mem_stats_t (see mem_get_stats). Backends get
  * only their opaque `impl`, never this handle.
  */
@@ -51,7 +51,7 @@ struct mem_allocator_t
   const mem_backend_api_t* backend_api;
   void* impl;
   size_t mem_allocations;
-  size_t bytes_allocated;
+  size_t bytes_requested;
 };
 
 /**
@@ -235,7 +235,7 @@ mem_allocator_t* mem_create(const mem_backend_id_t id)
 
   a->backend_api = backend_api;
   a->impl = backend_impl;
-  a->mem_allocations = a->bytes_allocated = 0;
+  a->mem_allocations = a->bytes_requested = 0;
 
   return a;
 }
@@ -274,7 +274,7 @@ void* mem_alloc(mem_allocator_t* a, size_t size)
   }
 
   a->mem_allocations++;
-  a->bytes_allocated += size;
+  a->bytes_requested += size;
 
   return p;
 }
@@ -294,7 +294,7 @@ void mem_free(mem_allocator_t* a, void* ptr)
   if (n > 0)
   {
     a->mem_allocations--;
-    a->bytes_allocated -= n;
+    a->bytes_requested -= n;
   }
 }
 
@@ -322,6 +322,8 @@ void mem_get_stats(mem_allocator_t* a, mem_stats_t* out_stats)
   out_stats->free_blocks = bs.free_blocks;
   out_stats->largest_free = bs.largest_free;
   out_stats->total_free = bs.total_free;
+  out_stats->bytes_requested = a->bytes_requested;
+  out_stats->bytes_in_use = bs.bytes_in_use;
 }
 
 size_t mem_live_allocations(const mem_allocator_t* a)

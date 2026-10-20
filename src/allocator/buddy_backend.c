@@ -139,6 +139,7 @@ typedef struct
 {
   uint8_t* arena_base;
   block_t* free_lists[MAX_ORDER + 1];
+  size_t bytes_in_use;
 } buddy_impl_t;
 
 // ------------------------------------------------------------------------------------------------
@@ -523,6 +524,8 @@ static void* buddy_alloc(void* impl, size_t size)
   block->user_size = size;
   block->magic = BLOCK_MAGIC(block);
 
+  buddy_impl->bytes_in_use += size_from_order(req_order);
+
   return (uint8_t*) block + HEADER_SIZE;
 }
 
@@ -570,6 +573,8 @@ static size_t buddy_free(void* impl, void* ptr)
     return 0;
   }
 
+  buddy_impl->bytes_in_use -= size_from_order(block->order);
+
   freed_size = block->user_size;
   block = merge_up(buddy_impl, block);
   block->is_free = true;
@@ -605,6 +610,7 @@ static void buddy_get_stats(void* impl, backend_stats_t* out_stats)
 
   *out_stats = (backend_stats_t){0};
   out_stats->bytes_mapped = BUDDY_ARENA_SIZE + sizeof(buddy_impl_t);
+  out_stats->bytes_in_use = buddy_impl->bytes_in_use;
 
   for (size_t order = 0; order < (MAX_ORDER + 1); order++)
   {

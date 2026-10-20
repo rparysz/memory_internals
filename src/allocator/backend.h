@@ -42,6 +42,7 @@ typedef struct
   size_t free_blocks;  ///< free blocks on the free list (0 for backends without one)
   size_t largest_free; ///< largest single free block (bytes)
   size_t total_free;   ///< total free bytes across all free blocks
+  size_t bytes_in_use; ///< total bytes in use
 } backend_stats_t;
 
 /**
