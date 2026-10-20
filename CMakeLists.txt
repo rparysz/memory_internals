@@ -27,7 +27,6 @@ add_custom_target(
 #   Ubuntu: sudo apt install libbenchmark-dev
 #   Arch:   sudo pacman -S benchmark
 find_package(benchmark REQUIRED)
-
 find_package(GTest REQUIRED)
 include(GoogleTest)
 
@@ -54,7 +53,9 @@ target_link_libraries(test_allocator PRIVATE
 
 # Fragmentation comparison accross placement policies
 add_executable(fragmentation bench/fragmentation.cpp)
+add_executable(alloc_bench bench/alloc_bench.cpp)
 target_link_libraries(fragmentation PRIVATE mem_alloc)
+target_link_libraries(alloc_bench PRIVATE benchmark::benchmark mem_alloc)
 
 gtest_discover_tests(test_allocator)
 
