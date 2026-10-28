@@ -88,10 +88,6 @@
 // Constants
 // ------------------------------------------------------------------------------------------------
 
-/** @brief Secret XOR'd into the address-derived block magic. */
-#define BLOCK_SECRET 0xFEDCBA99u
-/** @brief A block's expected magic: its own address XOR BLOCK_SECRET.*/
-#define BLOCK_MAGIC(b) ((uint32_t) ((uintptr_t) (b) ^ BLOCK_SECRET))
 /** @brief log2 of the smallest block, i.e. the size of an order-0 block. */
 #define MIN_ORDER_BITS 6u
 /** @brief Largest order; the single order-MAX_ORDER block is the whole arena. */
@@ -242,6 +238,11 @@ static size_t size_from_order(uint8_t order)
 static size_t get_payload_size(size_t order)
 {
   return size_from_order(order) - HEADER_SIZE;
+}
+
+static void* payload_of(block_t* b)
+{
+  return (uint8_t*) b + HEADER_SIZE;
 }
 
 /**
@@ -526,7 +527,7 @@ static void* buddy_alloc(void* impl, size_t size)
 
   buddy_impl->bytes_in_use += size_from_order(req_order);
 
-  return (uint8_t*) block + HEADER_SIZE;
+  return payload_of(block);
 }
 
 /**
@@ -595,6 +596,8 @@ static size_t buddy_free(void* impl, void* ptr)
 static void buddy_get_stats(void* impl, backend_stats_t* out_stats)
 {
   buddy_impl_t* buddy_impl = (buddy_impl_t*) impl;
+  block_t *head, *b;
+  size_t order, payload_size;
 
   if (buddy_impl == NULL)
   {
@@ -612,12 +615,12 @@ static void buddy_get_stats(void* impl, backend_stats_t* out_stats)
   out_stats->bytes_mapped = BUDDY_ARENA_SIZE + sizeof(buddy_impl_t);
   out_stats->bytes_in_use = buddy_impl->bytes_in_use;
 
-  for (size_t order = 0; order < (MAX_ORDER + 1); order++)
+  for (order = 0; order < (MAX_ORDER + 1); order++)
   {
-    block_t* head = buddy_impl->free_lists[order];
-    for (block_t* b = head; b != NULL; b = get_next(b))
+    head = buddy_impl->free_lists[order];
+    for (b = head; b != NULL; b = get_next(b))
     {
-      size_t payload_size = get_payload_size(order);
+      payload_size = get_payload_size(order);
       out_stats->free_blocks++;
       out_stats->total_free += payload_size;
 

@@ -117,10 +117,6 @@ typedef struct
 // Constants
 // ------------------------------------------------------------------------------------------------
 
-/** @brief Secret XORed into each block's magic sentinel. */
-#define BLOCK_SECRET 0xABCD1234
-/** @brief Address-derived magic for @p block; a relocated/foreign header won't match. */
-#define BLOCK_MAGIC(block) ((uint32_t) ((uintptr_t) (block) ^ BLOCK_SECRET))
 /** @brief Bytes the arena is mmap'd with (1 MiB). */
 #define FREE_LIST_ARENA_SIZE (1024 * 1024)
 /** @brief Block header size, rounded up so the payload stays max-aligned. */

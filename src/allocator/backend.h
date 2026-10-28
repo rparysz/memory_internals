@@ -27,6 +27,10 @@
 #define MEM_ALIGN alignof(max_align_t)
 /** @brief Round @p x up to a multiple of @p a (a must be a power of two). */
 #define MEM_ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
+/** @brief Secret XOR'd into the address-derived block magic. */
+#define BLOCK_SECRET 0xFEDCBA99u
+/** @brief A block's expected magic: its own address XOR BLOCK_SECRET.*/
+#define BLOCK_MAGIC(b) ((uint32_t) ((uintptr_t) (b) ^ BLOCK_SECRET))
 
 // ------------------------------------------------------------------------------------------------
 // Typedefs
