@@ -82,6 +82,11 @@ const mem_backend_api_t* backend_get_freelist_api(void);
  */
 const mem_backend_api_t* backend_get_buddy_api(void);
 
+/**
+ * @brief Get the slab backend's vtable (static, immutable).
+ */
+const mem_backend_api_t* backend_get_slab_api(void);
+
 // ------------------------------------------------------------------------------------------------
 // Common inline helper functions
 // ------------------------------------------------------------------------------------------------

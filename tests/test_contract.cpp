@@ -34,7 +34,8 @@ INSTANTIATE_TEST_SUITE_P(Backends,
                                            MEM_BACKEND_ID_FREELIST_BESTFIT,
                                            MEM_BACKEND_ID_FREELIST_FIRSTFIT,
                                            MEM_BACKEND_ID_FREELIST_WORSTFIT,
-                                           MEM_BACKEND_ID_BUDDY),
+                                           MEM_BACKEND_ID_BUDDY,
+                                           MEM_BACKEND_ID_SLAB),
                          [](const auto& info)
                          {
                            switch (info.param)
@@ -49,6 +50,8 @@ INSTANTIATE_TEST_SUITE_P(Backends,
                                return "freelist_worst_fit";
                              case MEM_BACKEND_ID_BUDDY:
                                return "buddy";
+                             case MEM_BACKEND_ID_SLAB:
+                               return "slab";
                              default:
                                return "unknown";
                            }

@@ -118,6 +118,8 @@ static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
       return backend_get_freelist_api();
     case MEM_BACKEND_ID_BUDDY:
       return backend_get_buddy_api();
+    case MEM_BACKEND_ID_SLAB:
+      return backend_get_slab_api();
   }
 
   return NULL;

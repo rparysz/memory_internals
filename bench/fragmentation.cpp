@@ -92,7 +92,8 @@ int main()
                                     {"best-fit", MEM_BACKEND_ID_FREELIST_BESTFIT},
                                     {"worst-fit", MEM_BACKEND_ID_FREELIST_WORSTFIT},
                                     {"next-fit", MEM_BACKEND_ID_FREELIST_NEXTFIT},
-                                    {"buddy", MEM_BACKEND_ID_BUDDY}};
+                                    {"buddy", MEM_BACKEND_ID_BUDDY},
+                                    {"slab", MEM_BACKEND_ID_SLAB}};
 
   std::print("{:<10} {:>12} {:>14} {:>12} {:>8} {:>9}\n", "policy", "free_blocks", "largest_free", "total_free", "frag", "int_frag");
 
@@ -101,7 +102,13 @@ int main()
     mem_stats_t stats = run(policy.id);
     double frag = stats.total_free ? 1.0 - static_cast<double>(stats.largest_free) / stats.total_free : 0.0;
     double int_frag = stats.bytes_in_use ? 1.0 - static_cast<double>(stats.bytes_requested) / stats.bytes_in_use : 0.0;
-    std::print("{:<10} {:>12} {:>14} {:>12} {:>8.3f} {:>9.3f}\n", policy.name, stats.free_blocks, stats.largest_free, stats.total_free, frag, int_frag);
+    std::print("{:<10} {:>12} {:>14} {:>12} {:>8.3f} {:>9.3f}\n",
+               policy.name,
+               stats.free_blocks,
+               stats.largest_free,
+               stats.total_free,
+               frag,
+               int_frag);
   }
 
   return 0;

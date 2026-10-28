@@ -35,7 +35,8 @@ add_library(mem_alloc
   src/allocator/allocator.c
   src/allocator/mmap_backend.c
   src/allocator/freelist_backend.c
-  src/allocator/buddy_backend.c)
+  src/allocator/buddy_backend.c
+  src/allocator/slab_backend.c)
 
 target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
 
@@ -45,7 +46,8 @@ add_executable(test_allocator
   tests/test_contract.cpp
   tests/test_mmap.cpp
   tests/test_freelist.cpp
-  tests/test_buddy.cpp)
+  tests/test_buddy.cpp
+  tests/test_slab.cpp)
 target_link_libraries(test_allocator PRIVATE
   mem_alloc
   GTest::gtest
