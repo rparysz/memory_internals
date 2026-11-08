@@ -28,6 +28,7 @@ add_custom_target(
 #   Arch:   sudo pacman -S benchmark
 find_package(benchmark REQUIRED)
 find_package(GTest REQUIRED)
+find_package(Threads REQUIRED)
 include(GoogleTest)
 
 # The allocator library (C). Each stage adds a source file here.
@@ -36,8 +37,10 @@ add_library(mem_alloc
   src/allocator/mmap_backend.c
   src/allocator/freelist_backend.c
   src/allocator/buddy_backend.c
-  src/allocator/slab_backend.c)
+  src/allocator/slab_backend.c
+  src/allocator/tcache_backend.c)
 
+target_link_libraries(mem_alloc PUBLIC Threads::Threads)
 target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
 
 # Correctness tests (C++, plain asserts, run via ctest).
@@ -47,7 +50,8 @@ add_executable(test_allocator
   tests/test_mmap.cpp
   tests/test_freelist.cpp
   tests/test_buddy.cpp
-  tests/test_slab.cpp)
+  tests/test_slab.cpp
+  tests/test_tcache.cpp)
 target_link_libraries(test_allocator PRIVATE
   mem_alloc
   GTest::gtest

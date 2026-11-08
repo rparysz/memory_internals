@@ -46,7 +46,7 @@ typedef struct
   size_t free_blocks;  ///< free blocks on the free list (0 for backends without one)
   size_t largest_free; ///< largest single free block (bytes)
   size_t total_free;   ///< total free bytes across all free blocks
-  size_t bytes_in_use; ///< total bytes in use
+  size_t bytes_in_use; ///< live block bytes served (header + payload per live alloc)
 } backend_stats_t;
 
 /**
@@ -68,24 +68,29 @@ typedef struct
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief Get the mmap backend's vtable (static, immutable).
+ * @brief Get the mmap backend's vtable.
  */
 const mem_backend_api_t* backend_get_mmap_api(void);
 
 /**
- * @brief Get the free-list backend's vtable (static, immutable); serves all FREELIST_* policies.
+ * @brief Get the free-list backend's vtable; serves all FREELIST_* policies.
  */
 const mem_backend_api_t* backend_get_freelist_api(void);
 
 /**
- * @brief Get the buddy backend's vtable (static, immutable).
+ * @brief Get the buddy backend's vtable.
  */
 const mem_backend_api_t* backend_get_buddy_api(void);
 
 /**
- * @brief Get the slab backend's vtable (static, immutable).
+ * @brief Get the slab backend's vtable.
  */
 const mem_backend_api_t* backend_get_slab_api(void);
+
+/**
+ * @brief Get the tcache backend's vtable.
+ */
+const mem_backend_api_t* backend_get_tcache_api();
 
 // ------------------------------------------------------------------------------------------------
 // Common inline helper functions

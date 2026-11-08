@@ -36,7 +36,7 @@ typedef struct
   size_t live_allocations;
   size_t bytes_mapped;
   size_t bytes_requested; ///< sum of live requested sizes (what callers asked for)
-  size_t bytes_in_use;    ///< sum of live block sizes handed out (requested + internal waste)
+  size_t bytes_in_use;    ///< sum of live block sizes handed out (requested + header + internal waste)
 } mem_stats_t;
 
 /**
@@ -51,6 +51,7 @@ typedef enum
   MEM_BACKEND_ID_FREELIST_NEXTFIT,
   MEM_BACKEND_ID_BUDDY,
   MEM_BACKEND_ID_SLAB,
+  MEM_BACKEND_ID_TCACHE,
 } mem_backend_id_t;
 
 /**

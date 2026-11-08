@@ -35,7 +35,8 @@ INSTANTIATE_TEST_SUITE_P(Backends,
                                            MEM_BACKEND_ID_FREELIST_FIRSTFIT,
                                            MEM_BACKEND_ID_FREELIST_WORSTFIT,
                                            MEM_BACKEND_ID_BUDDY,
-                                           MEM_BACKEND_ID_SLAB),
+                                           MEM_BACKEND_ID_SLAB,
+                                           MEM_BACKEND_ID_TCACHE),
                          [](const auto& info)
                          {
                            switch (info.param)
@@ -52,6 +53,8 @@ INSTANTIATE_TEST_SUITE_P(Backends,
                                return "buddy";
                              case MEM_BACKEND_ID_SLAB:
                                return "slab";
+                             case MEM_BACKEND_ID_TCACHE:
+                               return "tcache";
                              default:
                                return "unknown";
                            }

@@ -93,7 +93,8 @@ int main()
                                     {"worst-fit", MEM_BACKEND_ID_FREELIST_WORSTFIT},
                                     {"next-fit", MEM_BACKEND_ID_FREELIST_NEXTFIT},
                                     {"buddy", MEM_BACKEND_ID_BUDDY},
-                                    {"slab", MEM_BACKEND_ID_SLAB}};
+                                    {"slab", MEM_BACKEND_ID_SLAB},
+                                    {"tcache", MEM_BACKEND_ID_TCACHE}};
 
   std::print("{:<10} {:>12} {:>14} {:>12} {:>8} {:>9}\n", "policy", "free_blocks", "largest_free", "total_free", "frag", "int_frag");
 
