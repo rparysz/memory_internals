@@ -14,6 +14,15 @@
         "CMAKE_C_FLAGS": "-fsanitize=address,undefined -g",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -g"
       }
+    },
+    {
+      "name": "tsan",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-fsanitize=thread -g",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -g"
+      }
     }
   ],
   "buildPresets": [
@@ -24,6 +33,10 @@
     {
       "name": "asan",
       "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
     }
   ],
   "testPresets": [
@@ -37,6 +50,13 @@
     {
       "name": "asan",
       "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
       "output": {
         "outputOnFailure": true
       }

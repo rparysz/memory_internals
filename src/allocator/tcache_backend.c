@@ -32,15 +32,38 @@
  * on that boundary would cross it every operation and lock twice per iteration (thrash);
  * the gap between the thresholds is what prevents that.
  *
- * PER-THREAD CACHE OWNERSHIP (the subtle part). Each cache belongs to a
- * (thread x allocator) pair, reached through thread-specific data:
+ * PER-THREAD CACHE OWNERSHIP. Each cache belongs to a (thread x allocator) paed-specific data, so each thread holds a distinct cache per
+ * allocator instance and a dying thread's cache is reclaimed.
+ *
+ * - thread_cache_t{list[],count[],owner,reg_next} reached via
+ *     pthread_getspecific(impl->tsd_key); os_mmap'd, not calloc'd (no libc
+ *       malloc dependency / no recursion if ever LD_PRELOADed)
+ *       - get_cache: lazy create on first touch, setspecific, register
+ *       - cache_destructor (pthread_key destructor): on thread exit, flush the
+ *         cache's blocks to central, unlink from registry, os_unmap
+ *           (portable tcache_thread_shutdown)
+ *           - registry of live caches on impl so destroy() reclaims caches of
+ *             threads still alive; destroy deletes the key first (no late
+ *               destructor double-unmap), then frees the whole list
+ *               - rename thread_push/pop -> cache_push/cache_pop
+ *               - get_stats walks central + all registered caches under the lock
+ *
+ *               Fixes found during the doc pass:
+ *               - destroy: pthread_key_delete must precede the registry-free loop
+ *                 (else a thread exiting mid-destroy could double-os_unmap a cache)
+ *                 - get_stats: registry walk updated largest_free outside the block loop,
+ *                   inflating it for empty classes; moved inside to match the central walk
+ *
+ *                   Docs: full file header (two-tier model, batch/lock amortisation with the
+ *                   fill-to-32 / flush-above-64 hysteresis, TSD/registry teardown), section
+ *                   banners, and doxy on every macro, type, and function.vr, reached
+ * through thread-specific data:
  *
  *   impl->tsd_key  --- pthread_getspecific() --->  this thread's thread_cache_t
  *
  * The key carries a DESTRUCTOR fired on thread exit (cache_destructor), which flushes
  * the dying thread's blocks back to central and unmaps the cache -- else a thread that
- * exits would leak its cached blocks (glibc's tcache_thread_shutdown, made portable).
- * Because this allocator is INSTANTIABLE (unlike glibc's singleton malloc), the reverse
+ * exits would leak its cached blocks. Because this allocator is INSTANTIABLE, the reverse
  * can also happen: the allocator is destroyed while worker threads are still alive. So
  * impl keeps a REGISTRY of every live cache and destroy() frees them all. Two teardown
  * paths, and either lifetime may end first:
@@ -56,6 +79,7 @@
  */
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -134,7 +158,7 @@ struct tcache_impl
   uint8_t* bump;                           ///< next un-carved byte; [base, bump) is carved
   block_t* central_free_list[NUM_CLASSES]; ///< shared per-class free lists (mutex-guarded)
   pthread_mutex_t lock;                    ///< guards the central lists, bump, and the registry
-  size_t bytes_in_use;                     ///< live block bytes served (header + payload)
+  _Atomic size_t bytes_in_use;             ///< live block bytes served (header + payload)
   pthread_key_t tsd_key;                   ///< per-thread cache pointer + thread-exit destructor
   thread_cache_t* registry;                ///< LIFO list of every live cache (guarded by lock)
 };

@@ -33,6 +33,7 @@
 #include "mem/allocator.h"
 #include "backend.h"
 #include "log.h"
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,8 +51,8 @@ struct mem_allocator_t
 {
   const mem_backend_api_t* backend_api;
   void* impl;
-  size_t mem_allocations;
-  size_t bytes_requested;
+  _Atomic size_t mem_allocations;
+  _Atomic size_t bytes_requested;
 };
 
 /**
