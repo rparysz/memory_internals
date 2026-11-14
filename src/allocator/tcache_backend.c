@@ -1,11 +1,58 @@
 /**
- *
  * File: tcache_backend.c
- *
  * Author: Rafal Parysz
  * Date: Wed 04 Nov 2026
  *
- * @brief Implementation of tcache_backend
+ * @brief Thread-caching allocator backend -- a per-thread cache in front of a
+ *        mutex-protected central pool, modelled on glibc's tcache / tcmalloc.
+ *
+ * Built on the same size-class machinery as slab_backend.c (fixed 16 B-spaced
+ * classes, O(1) pop/push, lazy slab carve, no splitting/coalescing), but with a
+ * two-tier structure that keeps the common path OFF the lock:
+ *
+ *   TIER 1  per-thread cache (thread_cache_t, no lock)     <- alloc/free hit here
+ *   TIER 2  central pool (central_free_list[], one mutex)  <- touched only on a miss
+ *   TIER 3  arena (bump pointer, carved into slabs)        <- touched only on refill
+ *
+ *   thread A - cache -+                        +- cache - thread B
+ *                     |   (miss: lock once)    |
+ *                     +--> central_free_list <-+          (shared, mutex-guarded)
+ *                                 |
+ *                                 v  (empty: carve a slab)
+ *                          arena  [slab][slab][ un-carved ]
+ *                                 ^base       ^bump       ^end
+ *
+ * BATCHING amortises the lock. The two thresholds are deliberately far apart: a refill
+ * fills an empty cache to BATCH_SIZE (32) under ONE lock. A flush fires only once the
+ * cache grows past CACHE_CAP (2*BATCH = 64) and sheds ONE batch, back down to 32 -- it
+ * never empties the cache. So after either event the cache sits near the middle (32),
+ * with a full batch of slack on each side: ~32 allocs before the next refill, ~32 frees
+ * before the next flush. One lock buys ~32 lock-free ops -- that is why the tier exists.
+ * If instead both events triggered at a single count, a workload doing alloc/free right
+ * on that boundary would cross it every operation and lock twice per iteration (thrash);
+ * the gap between the thresholds is what prevents that.
+ *
+ * PER-THREAD CACHE OWNERSHIP (the subtle part). Each cache belongs to a
+ * (thread x allocator) pair, reached through thread-specific data:
+ *
+ *   impl->tsd_key  --- pthread_getspecific() --->  this thread's thread_cache_t
+ *
+ * The key carries a DESTRUCTOR fired on thread exit (cache_destructor), which flushes
+ * the dying thread's blocks back to central and unmaps the cache -- else a thread that
+ * exits would leak its cached blocks (glibc's tcache_thread_shutdown, made portable).
+ * Because this allocator is INSTANTIABLE (unlike glibc's singleton malloc), the reverse
+ * can also happen: the allocator is destroyed while worker threads are still alive. So
+ * impl keeps a REGISTRY of every live cache and destroy() frees them all. Two teardown
+ * paths, and either lifetime may end first:
+ *
+ *   thread exits first  -> cache_destructor: flush -> unregister -> os_unmap(cache)
+ *   allocator destroyed -> destroy(): key_delete (stops late destructors) -> free registry
+ *
+ * The cache itself is os_mmap'd, never malloc'd -- an allocator must not depend on the
+ * allocator it may one day replace (LD_PRELOAD would recurse).
+ *
+ * Memory layout, size classes and the in-block header are identical to slab_backend.c;
+ * see there for the size-class and slab-carve diagrams.
  */
 
 #include <pthread.h>
@@ -13,7 +60,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 #include "backend.h"
 #include "log.h"
@@ -36,34 +82,65 @@
 /** @brief Total arena bytes handed out as slabs by the bump pointer (1 MiB). */
 #define TCACHE_ARENA_SIZE (1 << 20)
 
+/** @brief Blocks moved between a thread cache and central in one locked batch (amortises the mutex). */
 #define BATCH_SIZE 32u
+/** @brief Flush trigger: when a thread cache grows past this (2*BATCH), free() sheds one batch. The gap
+ *         above BATCH_SIZE is what keeps steady alloc/free churn off the lock (see file header). */
 #define CACHE_CAP (2u * BATCH_SIZE)
 
 _Static_assert(CLASS_SPACING % MEM_ALIGN == 0, "class spacing must keep slab blocks aligned");
 
+// ------------------------------------------------------------------------------------------------
+// Types
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief In-place block header (identical to slab's). Sits at the block's front; the `next`
+ *        link is live only while the block is free (parked on a thread cache or central list).
+ */
 typedef struct block
 {
-  struct block* next;
-  size_t user_size;
-  uint32_t magic;
-  uint8_t class_idx;
-  bool is_free;
+  struct block* next; ///< safe-linked free-list link (mangled; valid only while free)
+  size_t user_size;   ///< exact bytes the caller requested (free returns it)
+  uint32_t magic;     ///< address-derived guard, checked first in free
+  uint8_t class_idx;  ///< size class this block was carved for
+  bool is_free;       ///< double-free guard: is it already on a list?
 } block_t;
 
-typedef struct
+/** @brief Forward declaration: thread_cache_t and tcache_impl reference each other (see file header). */
+typedef struct tcache_impl tcache_impl_t;
+
+/**
+ * @brief One thread's private caches FOR ONE allocator (a thread x allocator pair). Reached via
+ *        pthread_getspecific(impl->tsd_key); freed by the key destructor (thread exits first) or
+ *        by destroy() walking the registry (allocator dies first).
+ */
+typedef struct thread_cache
 {
-  uint8_t* arena_base;
-  uint8_t* bump;
-  block_t* central_free_list[NUM_CLASSES];
-  pthread_mutex_t lock;
-  size_t bytes_in_use;
-} tcache_impl_t;
+  block_t* list[NUM_CLASSES];    ///< per-class LIFO free lists (lock-free; this thread only)
+  size_t count[NUM_CLASSES];     ///< per-class depth; drives the CACHE_CAP flush decision
+  tcache_impl_t* owner;          ///< back-pointer so the destructor can reach the central pool
+  struct thread_cache* reg_next; ///< intrusive link in owner->registry (guarded by owner->lock)
+} thread_cache_t;
+
+/**
+ * @brief Per-allocator state (own mmap, not inside the arena): the arena + bump pointer, the shared
+ *        central pool and its lock, the TSD key that finds each thread's cache, and the registry of
+ *        every live cache for teardown.
+ */
+struct tcache_impl
+{
+  uint8_t* arena_base;                     ///< start of the slab arena (own mmap)
+  uint8_t* bump;                           ///< next un-carved byte; [base, bump) is carved
+  block_t* central_free_list[NUM_CLASSES]; ///< shared per-class free lists (mutex-guarded)
+  pthread_mutex_t lock;                    ///< guards the central lists, bump, and the registry
+  size_t bytes_in_use;                     ///< live block bytes served (header + payload)
+  pthread_key_t tsd_key;                   ///< per-thread cache pointer + thread-exit destructor
+  thread_cache_t* registry;                ///< LIFO list of every live cache (guarded by lock)
+};
 
 /** @brief Per-block header size, rounded up so the payload after it stays MEM_ALIGN-aligned. */
 #define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
-
-static _Thread_local block_t* s_thread_list[NUM_CLASSES];
-static _Thread_local size_t s_thread_count[NUM_CLASSES];
 
 // ------------------------------------------------------------------------------------------------
 // Pointer safety (safe-linking)
@@ -138,12 +215,18 @@ static inline uint8_t* get_arena_end(tcache_impl_t* impl)
   return impl->arena_base + TCACHE_ARENA_SIZE;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Central pool (shared across threads, mutex-guarded)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push @p b onto the central free list for its class. LIFO, O(1). Caller holds impl->lock. */
 static void central_push(tcache_impl_t* impl, uint8_t class_idx, block_t* b)
 {
   set_next(b, impl->central_free_list[class_idx]);
   impl->central_free_list[class_idx] = b;
 }
 
+/** @brief Pop one block off the central free list for @p class_idx, or NULL if empty. Caller holds impl->lock. */
 static block_t* central_pop(tcache_impl_t* impl, uint8_t class_idx)
 {
   block_t* b = impl->central_free_list[class_idx];
@@ -157,27 +240,43 @@ static block_t* central_pop(tcache_impl_t* impl, uint8_t class_idx)
   return b;
 }
 
-static void thread_push(uint8_t class_idx, block_t* b)
+// ------------------------------------------------------------------------------------------------
+// Thread cache (per-thread, lock-free)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push @p b onto this thread's cache for its class and bump the count. LIFO, O(1), no lock. */
+static void cache_push(thread_cache_t* c, uint8_t class_idx, block_t* b)
 {
-  set_next(b, s_thread_list[class_idx]);
-  s_thread_list[class_idx] = b;
-  s_thread_count[class_idx]++;
+  set_next(b, c->list[class_idx]);
+  c->list[class_idx] = b;
+  c->count[class_idx]++;
 }
 
-static block_t* thread_pop(uint8_t class_idx)
+/** @brief Pop one block off this thread's cache for @p class_idx (dropping the count), or NULL if empty. No lock. */
+static block_t* cache_pop(thread_cache_t* c, uint8_t class_idx)
 {
-  block_t* b = s_thread_list[class_idx];
+  block_t* b = c->list[class_idx];
 
   if (!b)
   {
     return NULL;
   }
 
-  s_thread_list[class_idx] = get_next(b);
-  s_thread_count[class_idx]--;
+  c->list[class_idx] = get_next(b);
+  c->count[class_idx]--;
   return b;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Slab carve & batch transfer (cache <-> central, one lock per batch)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Carve one fresh slab for @p class_idx off the bump pointer: slice min(remaining, SLAB_SIZE) into
+ *        whole blocks, push all but one onto the central list, and return the last to the caller. Stamps
+ *        each block's magic/class/is_free. Caller holds impl->lock.
+ * @return a block for the caller, or NULL if not even one block fits (arena exhausted).
+ */
 static block_t* refill_class(tcache_impl_t* impl, uint8_t class_idx)
 {
   block_t *b, *first;
@@ -213,35 +312,44 @@ static block_t* refill_class(tcache_impl_t* impl, uint8_t class_idx)
   return first;
 }
 
-static size_t refill_from_central(tcache_impl_t* impl, uint8_t class_idx)
+/**
+ * @brief Move up to BATCH_SIZE blocks central -> @p cache for @p class_idx under ONE lock (carving a fresh
+ *        slab via refill_class when central runs dry). The amortisation: one lock per batch, not per block.
+ * @return the number of blocks moved (0 = central empty AND arena exhausted = OOM).
+ */
+static size_t refill_from_central(tcache_impl_t* impl, thread_cache_t* cache, uint8_t class_idx)
 {
   size_t moved;
-  block_t* b;
+  block_t* block;
 
   pthread_mutex_lock(&impl->lock);
 
   for (moved = 0; moved < BATCH_SIZE; moved++)
   {
-    b = central_pop(impl, class_idx);
+    block = central_pop(impl, class_idx);
 
-    if (!b)
+    if (!block)
     {
-      b = refill_class(impl, class_idx);
+      block = refill_class(impl, class_idx);
 
-      if (!b)
+      if (!block)
       {
         break;
       }
     }
 
-    thread_push(class_idx, b);
+    cache_push(cache, class_idx, block);
   }
 
   pthread_mutex_unlock(&impl->lock);
   return moved;
 }
 
-static void flush_to_central(tcache_impl_t* impl, uint8_t class_idx)
+/**
+ * @brief Shed up to BATCH_SIZE blocks @p cache -> central for @p class_idx under ONE lock. Called from free
+ *        when a cache grows past CACHE_CAP, returning memory other threads can reuse.
+ */
+static void flush_to_central(tcache_impl_t* impl, thread_cache_t* cache, uint8_t class_idx)
 {
   size_t i;
   block_t* b;
@@ -249,7 +357,7 @@ static void flush_to_central(tcache_impl_t* impl, uint8_t class_idx)
 
   for (i = 0; i < BATCH_SIZE; i++)
   {
-    b = thread_pop(class_idx);
+    b = cache_pop(cache, class_idx);
 
     if (!b)
     {
@@ -262,6 +370,119 @@ static void flush_to_central(tcache_impl_t* impl, uint8_t class_idx)
   pthread_mutex_unlock(&impl->lock);
 }
 
+// ------------------------------------------------------------------------------------------------
+// Thread-specific data & cache lifetime (create on first touch, reclaim on teardown)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push @p c onto impl's registry of live caches (LIFO). Takes impl->lock itself (caller must NOT hold it). */
+static void register_cache(tcache_impl_t* impl, thread_cache_t* c)
+{
+  pthread_mutex_lock(&impl->lock);
+  c->reg_next = impl->registry;
+  impl->registry = c;
+  pthread_mutex_unlock(&impl->lock);
+}
+
+/**
+ * @brief Remove @p c from the registry (singly-linked). Uses a pointer-to-pointer so the head needs no
+ *        special case: pp names the slot pointing at the current node, so *pp = c->reg_next splices c out
+ *        wherever it sits. Caller holds impl->lock.
+ */
+static void unregister_cache(tcache_impl_t* impl, thread_cache_t* c)
+{
+  thread_cache_t** pp = &impl->registry;
+
+  while (*pp && *pp != c)
+  {
+    pp = &((*pp)->reg_next);
+  }
+
+  if (*pp == c)
+  {
+    *pp = c->reg_next;
+  }
+}
+
+/**
+ * @brief This thread's cache for THIS allocator, created lazily on first touch: look it up via the TSD key,
+ *        else os_mmap one (zeroed, no libc malloc), bind it to the key, and register it. The hot-path entry
+ *        for alloc/free.
+ * @return the cache, or NULL on mmap/TSD failure (caller treats as OOM).
+ */
+static thread_cache_t* get_cache(tcache_impl_t* impl)
+{
+  thread_cache_t* c = pthread_getspecific(impl->tsd_key);
+
+  if (c)
+  {
+    return c;
+  }
+
+  c = os_mmap(sizeof(thread_cache_t));
+
+  if (!c)
+  {
+    return NULL;
+  }
+
+  c->owner = impl;
+
+  if (pthread_setspecific(impl->tsd_key, c) != 0)
+  {
+    os_unmap(c, sizeof(thread_cache_t));
+    return NULL;
+  }
+
+  register_cache(impl, c);
+  return c;
+}
+
+/**
+ * @brief Empty every class list of @p c into the central pool (used at thread exit). Caller holds impl->lock
+ *        (impl is taken from c->owner).
+ */
+static void flush_all_to_central(thread_cache_t* c)
+{
+  tcache_impl_t* impl = c->owner;
+  block_t* b;
+  uint8_t class_idx;
+
+  for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
+  {
+    while ((b = cache_pop(c, class_idx)) != NULL)
+    {
+      central_push(impl, class_idx, b);
+    }
+  }
+}
+
+/**
+ * @brief pthread TSD destructor: runs on THREAD EXIT with this thread's cache. Hands its blocks back to
+ *        central, unlinks it from the registry, and unmaps it -- so a dying thread leaks nothing. This is
+ *        glibc's tcache_thread_shutdown, made portable. Flush + unregister under the lock; unmap outside it.
+ */
+static void cache_destructor(void* arg)
+{
+  thread_cache_t* c = (thread_cache_t*) arg;
+  tcache_impl_t* impl = c->owner;
+
+  pthread_mutex_lock(&impl->lock);
+  flush_all_to_central(c);
+  unregister_cache(impl, c);
+  pthread_mutex_unlock(&impl->lock);
+
+  os_unmap(c, sizeof(thread_cache_t));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Backend API (the vtable: create / destroy / alloc / free / stats)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Create a tcache allocator: own mmap for impl + a TCACHE_ARENA_SIZE arena, bump at the base,
+ *        mutex and TSD key (with the thread-exit destructor) initialised. @p id unused (one variant).
+ * @return the opaque impl, or NULL if any mmap/init step fails (unwinds everything already set up).
+ */
 static void* tcache_create(mem_backend_id_t id)
 {
   (void) id;
@@ -293,12 +514,26 @@ static void* tcache_create(mem_backend_id_t id)
     return NULL;
   }
 
+  if (pthread_key_create(&impl->tsd_key, cache_destructor) != 0)
+  {
+    pthread_mutex_destroy(&impl->lock);
+    os_unmap(impl->arena_base, TCACHE_ARENA_SIZE);
+    os_unmap(impl, sizeof(tcache_impl_t));
+    return NULL;
+  }
+
   return impl;
 }
 
+/**
+ * @brief Destroy the allocator. Caller contract: no concurrent alloc/free. Delete the TSD key first (so no
+ *        late thread-exit destructor fires on a cache being freed), free every registered cache, then the
+ *        mutex, arena and impl. NULL is a no-op.
+ */
 static void tcache_destroy(void* impl)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
+  thread_cache_t *cache, *next;
 
   if (!tcache_impl)
   {
@@ -306,17 +541,31 @@ static void tcache_destroy(void* impl)
     return;
   }
 
+  // Delete the key FIRST so no late thread-exit destructor fires on a cache we free below.
+  pthread_key_delete(tcache_impl->tsd_key);
+
+  for (cache = tcache_impl->registry; cache;)
+  {
+    next = cache->reg_next;
+    os_unmap(cache, sizeof(thread_cache_t));
+    cache = next;
+  }
+
   pthread_mutex_destroy(&tcache_impl->lock);
   os_unmap(tcache_impl->arena_base, TCACHE_ARENA_SIZE);
   os_unmap(tcache_impl, sizeof(tcache_impl_t));
-  memset(s_thread_list, 0, sizeof(s_thread_list));
-  memset(s_thread_count, 0, sizeof(s_thread_count));
 }
 
+/**
+ * @brief Allocate >= @p size bytes. Fast path: pop this thread's cache (no lock). On a miss, refill a batch
+ *        from central under one lock and retry. O(1) amortised.
+ * @return a MEM_ALIGN-aligned payload pointer, or NULL if too big (> MAX_CLASS_SIZE) or OOM.
+ */
 static void* tcache_alloc(void* impl, size_t size)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
-  block_t* b;
+  thread_cache_t* cache;
+  block_t* block;
   uint8_t class_idx;
 
   if (!tcache_impl)
@@ -332,34 +581,47 @@ static void* tcache_alloc(void* impl, size_t size)
     return NULL;
   }
 
-  b = thread_pop(class_idx);
+  cache = get_cache(tcache_impl);
 
-  if (!b)
+  if (!cache)
   {
-    refill_from_central(tcache_impl, class_idx);
-    b = thread_pop(class_idx);
+    return NULL;
+  }
 
-    if (!b)
+  block = cache_pop(cache, class_idx);
+
+  if (!block)
+  {
+    refill_from_central(tcache_impl, cache, class_idx);
+    block = cache_pop(cache, class_idx);
+
+    if (!block)
     {
       return NULL;
     }
   }
 
-  b->user_size = size;
-  b->is_free = false;
+  block->user_size = size;
+  block->is_free = false;
   tcache_impl->bytes_in_use += block_size_for_class(class_idx);
 
-  return payload_of(b);
+  return payload_of(block);
 }
 
+/**
+ * @brief Free @p ptr: validate its magic, reject double frees (is_free), then push it onto this thread's
+ *        cache; if the cache grows past CACHE_CAP, shed a batch to central. free(NULL) is a no-op.
+ * @return the original requested size (user_size), for the orchestrator's accounting.
+ */
 static size_t tcache_free(void* impl, void* ptr)
 {
-  tcache_impl_t* tache_impl = (tcache_impl_t*) impl;
+  tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
+  thread_cache_t* cache;
   block_t* block;
   size_t user_size;
   uint8_t class_idx;
 
-  if (!tache_impl)
+  if (!tcache_impl)
   {
     LOG_ERR("Given impl is NULL");
     return 0;
@@ -386,23 +648,43 @@ static size_t tcache_free(void* impl, void* ptr)
   class_idx = block->class_idx;
   user_size = block->user_size;
   block->is_free = true;
-  tache_impl->bytes_in_use -= block_size_for_class(class_idx);
+  tcache_impl->bytes_in_use -= block_size_for_class(class_idx);
 
-  thread_push(class_idx, block);
+  cache = get_cache(tcache_impl);
 
-  if (s_thread_count[class_idx] > CACHE_CAP)
+  if (!cache)
   {
-    flush_to_central(tache_impl, class_idx);
+    // Extreme OOM: can't even mmap a cache.
+    // Return the block straight to central under the lock.
+    pthread_mutex_lock(&tcache_impl->lock);
+    central_push(tcache_impl, class_idx, block);
+    pthread_mutex_unlock(&tcache_impl->lock);
+    return user_size;
+  }
+
+  cache_push(cache, class_idx, block);
+
+  if (cache->count[class_idx] > CACHE_CAP)
+  {
+    flush_to_central(tcache_impl, cache, class_idx);
   }
 
   return user_size;
 }
 
+/**
+ * @brief Fill a stats snapshot. Free space has three forms, all counted: the central free lists, every
+ *        registered thread cache's parked blocks (both walked under the lock), and the un-carved arena tail.
+ *        bytes_in_use is the running counter (block bytes = header + payload).
+ * @note Single-thread-exact; under concurrency the per-cache walk is best-effort (other threads mutate their
+ *       own lists without the central lock), so counts may be slightly off -- acceptable for a stats call.
+ */
 static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
+  thread_cache_t* cache;
   block_t* block;
-  size_t payload, uncarved;
+  size_t payload_size, uncarved_size;
   uint8_t class_idx;
 
   if (!tcache_impl)
@@ -422,42 +704,57 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
   out_stats->bytes_mapped = TCACHE_ARENA_SIZE + sizeof(tcache_impl_t);
   out_stats->bytes_in_use = tcache_impl->bytes_in_use;
 
+  pthread_mutex_lock(&tcache_impl->lock);
+
+  // Get stats from the central free list
   for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
   {
-    payload = payload_size_for_class(class_idx);
+    payload_size = payload_size_for_class(class_idx);
 
     for (block = tcache_impl->central_free_list[class_idx]; block; block = get_next(block))
     {
       out_stats->free_blocks++;
-      out_stats->total_free += payload;
+      out_stats->total_free += payload_size;
 
-      if (payload > out_stats->largest_free)
+      if (payload_size > out_stats->largest_free)
       {
-        out_stats->largest_free = payload;
-      }
-    }
-
-    for (block = s_thread_list[class_idx]; block; block = get_next(block))
-    {
-      out_stats->free_blocks++;
-      out_stats->total_free += payload;
-
-      if (payload > out_stats->largest_free)
-      {
-        out_stats->largest_free = payload;
+        out_stats->largest_free = payload_size;
       }
     }
   }
 
-  uncarved = (size_t) (get_arena_end(tcache_impl) - tcache_impl->bump);
-  out_stats->total_free += uncarved;
-
-  if (uncarved > out_stats->largest_free)
+  // Get stats from the entire registry
+  for (cache = tcache_impl->registry; cache; cache = cache->reg_next)
   {
-    out_stats->largest_free = uncarved;
+    for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
+    {
+      payload_size = payload_size_for_class(class_idx);
+
+      for (block = cache->list[class_idx]; block; block = get_next(block))
+      {
+        out_stats->free_blocks++;
+        out_stats->total_free += payload_size;
+
+        if (payload_size > out_stats->largest_free)
+        {
+          out_stats->largest_free = payload_size;
+        }
+      }
+    }
+  }
+
+  pthread_mutex_unlock(&tcache_impl->lock);
+
+  uncarved_size = (size_t) (get_arena_end(tcache_impl) - tcache_impl->bump);
+  out_stats->total_free += uncarved_size;
+
+  if (uncarved_size > out_stats->largest_free)
+  {
+    out_stats->largest_free = uncarved_size;
   }
 }
 
+/** @brief O(1) total bytes held from the OS: the arena plus the impl. */
 static size_t tcache_bytes_mapped(const void* impl)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
