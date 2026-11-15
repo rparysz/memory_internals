@@ -141,7 +141,7 @@ static void* mmap_alloc(void* impl, size_t size)
  * @param ptr  a pointer from mmap_alloc (NULL / bad magic returns 0).
  * @return the freed user size, or 0 if invalid.
  */
-static size_t mmap_free(void* impl, void* ptr)
+static void mmap_free(void* impl, void* ptr)
 {
   header_t* h;
   mmap_impl_t* mmap_impl = (mmap_impl_t*) impl;
@@ -150,13 +150,13 @@ static size_t mmap_free(void* impl, void* ptr)
   if (!mmap_impl)
   {
     LOG_ERR("mmap_impl is NULL");
-    return 0;
+    return;
   }
 
   if (!ptr)
   {
     LOG_ERR("given ptr is NULL");
-    return 0;
+    return;
   }
 
   h = (header_t*) ((uint8_t*) ptr - HEADER_SIZE);
@@ -164,7 +164,7 @@ static size_t mmap_free(void* impl, void* ptr)
   if (h->magic != MAGIC)
   {
     LOG_ERR("MAGIC doesnt match. Given 0x%08x, expected: 0x%08x", h->magic, MAGIC);
-    return 0;
+    return;
   }
 
   user_size = h->user_size;
@@ -172,8 +172,6 @@ static size_t mmap_free(void* impl, void* ptr)
   mmap_impl->bytes_requested -= user_size;
   mmap_impl->live_allocations--;
   os_unmap(h, h->mapped_size);
-
-  return user_size;
 }
 
 /**

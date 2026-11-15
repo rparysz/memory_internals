@@ -548,7 +548,7 @@ static void* buddy_alloc(void* impl, size_t size)
  *             foreign/corrupt pointer, or a double free is a no-op returning 0.
  * @return the freed block's user_size (for the orchestrator's accounting), or 0.
  */
-static size_t buddy_free(void* impl, void* ptr)
+static void buddy_free(void* impl, void* ptr)
 {
   buddy_impl_t* buddy_impl = (buddy_impl_t*) impl;
   block_t* block;
@@ -557,12 +557,12 @@ static size_t buddy_free(void* impl, void* ptr)
   if (buddy_impl == NULL)
   {
     LOG_ERR("given impl is NULL");
-    return 0;
+    return;
   }
 
   if (ptr == NULL)
   {
-    return 0;
+    return;
   }
 
   block = (block_t*) ((uint8_t*) ptr - HEADER_SIZE);
@@ -570,12 +570,12 @@ static size_t buddy_free(void* impl, void* ptr)
   if (block->magic != BLOCK_MAGIC(block))
   {
     LOG_ERR("bad magic");
-    return 0;
+    return;
   }
 
   if (block->is_free)
   {
-    return 0;
+    return;
   }
 
   freed_size = block->user_size;
@@ -586,8 +586,6 @@ static size_t buddy_free(void* impl, void* ptr)
   block = merge_up(buddy_impl, block);
   block->is_free = true;
   list_push(buddy_impl, block);
-
-  return freed_size;
 }
 
 /**

@@ -649,7 +649,7 @@ static void* tcache_alloc(void* impl, size_t size)
  *        cache; if the cache grows past CACHE_CAP, shed a batch to central. free(NULL) is a no-op.
  * @return the original requested size (user_size), for the orchestrator's accounting.
  */
-static size_t tcache_free(void* impl, void* ptr)
+static void tcache_free(void* impl, void* ptr)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
   thread_cache_t* cache;
@@ -660,12 +660,12 @@ static size_t tcache_free(void* impl, void* ptr)
   if (!tcache_impl)
   {
     LOG_ERR("Given impl is NULL");
-    return 0;
+    return;
   }
 
   if (!ptr)
   {
-    return 0;
+    return;
   }
 
   block = (block_t*) ((uint8_t*) ptr - BLOCK_HEADER_SIZE);
@@ -673,12 +673,12 @@ static size_t tcache_free(void* impl, void* ptr)
   if (block->magic != BLOCK_MAGIC(block))
   {
     LOG_ERR("bad magic");
-    return 0;
+    return;
   }
 
   if (block->is_free)
   {
-    return 0;
+    return;
   }
 
   class_idx = block->class_idx;
@@ -694,7 +694,7 @@ static size_t tcache_free(void* impl, void* ptr)
     pthread_mutex_lock(&tcache_impl->lock);
     central_push(tcache_impl, class_idx, block);
     pthread_mutex_unlock(&tcache_impl->lock);
-    return user_size;
+    return;
   }
 
   cache_push(cache, class_idx, block);
@@ -707,8 +707,6 @@ static size_t tcache_free(void* impl, void* ptr)
   cache->live_allocations--;
   cache->bytes_requested -= (int64_t) user_size;
   cache->bytes_in_use -= (int64_t) block_size_for_class(class_idx);
-
-  return user_size;
 }
 
 /**

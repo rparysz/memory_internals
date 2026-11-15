@@ -61,7 +61,7 @@ typedef struct
   void* (*create)(mem_backend_id_t id);                ///< build impl (self-configures from the id); NULL on failure
   void (*destroy)(void* impl);                         ///< release impl and its memory
   void* (*alloc)(void* impl, size_t size);             ///< allocate; returns user ptr or NULL
-  size_t (*free)(void* impl, void* ptr);               ///< free; returns the freed user size (0 if NULL/invalid)
+  void (*free)(void* impl, void* ptr);                 ///< free; NULL/invalid ptr is a no-op
   size_t (*get_bytes_mapped)(const void*);             ///< O(1) bytes held from the OS
   void (*get_stats)(void* impl, backend_stats_t* out); ///< fill a stats snapshot (may be O(n))
 } mem_backend_api_t;

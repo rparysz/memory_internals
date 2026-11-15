@@ -367,7 +367,7 @@ static void* slab_alloc(void* impl, size_t size)
  *
  * @return the freed user_size, or 0 for NULL / foreign / double-free.
  */
-static size_t slab_free(void* impl, void* ptr)
+static void slab_free(void* impl, void* ptr)
 {
   slab_impl_t* slab_impl = (slab_impl_t*) impl;
   block_t* block;
@@ -376,12 +376,12 @@ static size_t slab_free(void* impl, void* ptr)
   if (!slab_impl)
   {
     LOG_ERR("Given impl is NULL");
-    return 0;
+    return;
   }
 
   if (!ptr)
   {
-    return 0;
+    return;
   }
 
   block = (block_t*) ((uint8_t*) ptr - BLOCK_HEADER_SIZE);
@@ -389,12 +389,12 @@ static size_t slab_free(void* impl, void* ptr)
   if (block->magic != BLOCK_MAGIC(block))
   {
     LOG_ERR("bad magic");
-    return 0;
+    return;
   }
 
   if (block->is_free)
   {
-    return 0;
+    return;
   }
 
   freed = block->user_size;
@@ -404,8 +404,6 @@ static size_t slab_free(void* impl, void* ptr)
   slab_impl->bytes_in_use -= block_size_for_class(block->class_idx);
   slab_impl->live_allocations--;
   slab_impl->bytes_requested -= freed;
-
-  return freed;
 }
 
 /**

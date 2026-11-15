@@ -697,7 +697,7 @@ static void* freelist_alloc(void* impl, size_t size)
  * (to the previous block) whose user_size is stale.
  *
  */
-static size_t freelist_free(void* impl, void* ptr)
+static void freelist_free(void* impl, void* ptr)
 {
   freelist_impl_t* freelist_impl = (freelist_impl_t*) impl;
   block_t* block;
@@ -706,12 +706,12 @@ static size_t freelist_free(void* impl, void* ptr)
   if (!freelist_impl)
   {
     LOG_ERR("given freelist_impl is NULL");
-    return 0;
+    return;
   }
 
   if (ptr == NULL)
   {
-    return 0;
+    return;
   }
 
   block = block_from_payload(ptr);
@@ -719,13 +719,13 @@ static size_t freelist_free(void* impl, void* ptr)
   if (block->magic != BLOCK_MAGIC(block))
   {
     LOG_ERR("invalid magic in block");
-    return 0;
+    return;
   }
 
   if (block->is_free)
   {
     LOG_ERR("block already free");
-    return 0;
+    return;
   }
 
   user_size = block->user_size;
@@ -739,7 +739,6 @@ static size_t freelist_free(void* impl, void* ptr)
 
   block->is_free = true;
   list_push_front(freelist_impl, block);
-  return user_size;
 }
 
 static void freelist_get_stats(void* impl, backend_stats_t* out_stats)
