@@ -138,6 +138,7 @@ typedef struct
   size_t bytes_in_use;
   size_t live_allocations;
   size_t bytes_requested;
+  uint32_t order_bitmap;
 } buddy_impl_t;
 
 // ------------------------------------------------------------------------------------------------
@@ -295,6 +296,7 @@ static void list_push(buddy_impl_t* impl, block_t* b)
   }
 
   impl->free_lists[b->order] = b;
+  impl->order_bitmap |= (1u << b->order);
 }
 
 /**
@@ -325,6 +327,11 @@ static void list_unlink(buddy_impl_t* impl, block_t* b)
   {
     set_prev(bnext, bprev);
   }
+
+  if (impl->free_lists[b->order] == NULL)
+  {
+    impl->order_bitmap &= ~(1u << b->order);
+  }
 }
 
 /**
@@ -335,15 +342,14 @@ static void list_unlink(buddy_impl_t* impl, block_t* b)
  */
 static uint8_t find_free_order(buddy_impl_t* impl, uint8_t order)
 {
-  for (uint8_t avail_order = order; avail_order <= MAX_ORDER; avail_order++)
+  uint32_t avail = impl->order_bitmap & (UINT32_MAX << order);
+
+  if (avail == 0u)
   {
-    if (impl->free_lists[avail_order] != NULL)
-    {
-      return avail_order;
-    }
+    return INVALID_ORDER;
   }
 
-  return INVALID_ORDER;
+  return (uint8_t) __builtin_ctz(avail);
 }
 
 // ------------------------------------------------------------------------------------------------
