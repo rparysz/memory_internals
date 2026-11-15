@@ -121,11 +121,17 @@ BENCHMARK_CAPTURE(bm_alloc_free, tcache, MEM_BACKEND_ID_TCACHE);
 // the external mutex, purely as a comparison baseline.
 // ---------------------------------------------------------------------------
 
+// NOTE: the allocator is created once and deliberately NOT destroyed. Tearing it down
+// inside the benchmark would have thread 0 call mem_destroy while the other worker threads
+// are still exiting and firing their TSD destructors -- a data race that violates the
+// quiesce-before-destroy contract (see mem_create docs) and segfaults intermittently.
+// thread 0 cannot join the other GB threads, so the safe choice is to leak it (the OS
+// reclaims at process exit).
 static void bm_tcache_mt(benchmark::State& state)
 {
-  static mem_allocator_t* alloc;
+  static mem_allocator_t* alloc = nullptr;
 
-  if (state.thread_index() == 0)
+  if (state.thread_index() == 0 && alloc == nullptr)
   {
     alloc = mem_create(MEM_BACKEND_ID_TCACHE);
   }
@@ -136,20 +142,15 @@ static void bm_tcache_mt(benchmark::State& state)
     benchmark::DoNotOptimize(p);
     mem_free(alloc, p);
   }
-
-  if (state.thread_index() == 0)
-  {
-    mem_destroy(alloc);
-  }
 }
 BENCHMARK(bm_tcache_mt)->Threads(1)->Threads(2)->Threads(4)->Threads(8)->UseRealTime();
 
 static void bm_slab_global_lock_mt(benchmark::State& state)
 {
-  static mem_allocator_t* alloc;
+  static mem_allocator_t* alloc = nullptr;
   static std::mutex m;
 
-  if (state.thread_index() == 0)
+  if (state.thread_index() == 0 && alloc == nullptr)
   {
     alloc = mem_create(MEM_BACKEND_ID_SLAB);
   }
@@ -166,11 +167,6 @@ static void bm_slab_global_lock_mt(benchmark::State& state)
       std::lock_guard<std::mutex> lk(m);
       mem_free(alloc, p);
     }
-  }
-
-  if (state.thread_index() == 0)
-  {
-    mem_destroy(alloc);
   }
 }
 BENCHMARK(bm_slab_global_lock_mt)->Threads(1)->Threads(2)->Threads(4)->Threads(8)->UseRealTime();
