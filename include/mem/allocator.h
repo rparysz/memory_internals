@@ -51,7 +51,7 @@ typedef enum
   MEM_BACKEND_ID_FREELIST_NEXTFIT,
   MEM_BACKEND_ID_BUDDY,
   MEM_BACKEND_ID_SLAB,
-  MEM_BACKEND_ID_TCACHE,
+  MEM_BACKEND_ID_TCACHE, ///< thread-local caches over a locked central pool; the only thread-safe backend
 } mem_backend_id_t;
 
 /**
@@ -59,6 +59,11 @@ typedef enum
  *
  * @param id which backend to instantiate.
  * @return a new allocator handle, or NULL on failure.
+ *
+ * @note Thread safety: only MEM_BACKEND_ID_TCACHE is safe for concurrent use from
+ *       multiple threads. Every other backend is single-thread-use by design -- the
+ *       caller must serialize all alloc/free/stats access (or wrap it in a lock).
+ *       mem_destroy must be called with no other thread still using the allocator.
  */
 mem_allocator_t* mem_create(const mem_backend_id_t id);
 
