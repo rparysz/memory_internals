@@ -119,6 +119,8 @@ typedef struct
   uint8_t* bump;
   block_t* free_lists[NUM_CLASSES];
   size_t bytes_in_use;
+  size_t live_allocations;
+  size_t bytes_requested;
 } slab_impl_t;
 
 /** @brief Per-block header size, rounded up so the payload after it stays MEM_ALIGN-aligned. */
@@ -349,6 +351,8 @@ static void* slab_alloc(void* impl, size_t size)
   block->is_free = false;
 
   slab_impl->bytes_in_use += block_size_for_class(class_idx);
+  slab_impl->live_allocations++;
+  slab_impl->bytes_requested += size;
 
   return payload_of(block);
 }
@@ -398,6 +402,8 @@ static size_t slab_free(void* impl, void* ptr)
   list_push(slab_impl, block);
 
   slab_impl->bytes_in_use -= block_size_for_class(block->class_idx);
+  slab_impl->live_allocations--;
+  slab_impl->bytes_requested -= freed;
 
   return freed;
 }
@@ -429,9 +435,10 @@ static void slab_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
-
   out_stats->bytes_mapped = SLAB_ARENA_SIZE + sizeof(slab_impl_t);
   out_stats->bytes_in_use = slab_impl->bytes_in_use;
+  out_stats->live_allocations = slab_impl->live_allocations;
+  out_stats->bytes_requested = slab_impl->bytes_requested;
 
   for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
   {

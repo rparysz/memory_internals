@@ -52,6 +52,8 @@ _Static_assert(HEADER_SIZE % MEM_ALIGN == 0, "user pointer must be max-aligned")
 typedef struct
 {
   size_t bytes_mapped; ///< total bytes currently held from the OS
+  size_t live_allocations;
+  size_t bytes_requested;
 } mmap_impl_t;
 
 // ------------------------------------------------------------------------------------------------
@@ -126,6 +128,8 @@ static void* mmap_alloc(void* impl, size_t size)
   h->mapped_size = mmap_size;
   h->magic = MAGIC;
   mmap_impl->bytes_mapped += mmap_size;
+  mmap_impl->bytes_requested += size;
+  mmap_impl->live_allocations++;
 
   return (uint8_t*) ptr + HEADER_SIZE;
 }
@@ -165,6 +169,8 @@ static size_t mmap_free(void* impl, void* ptr)
 
   user_size = h->user_size;
   mmap_impl->bytes_mapped -= h->mapped_size;
+  mmap_impl->bytes_requested -= user_size;
+  mmap_impl->live_allocations--;
   os_unmap(h, h->mapped_size);
 
   return user_size;
@@ -190,7 +196,10 @@ static void mmap_get_stats(void* impl, backend_stats_t* out_stats)
     return;
   }
 
+  *out_stats = (backend_stats_t){0};
   out_stats->bytes_mapped = out_stats->bytes_in_use = mmap_impl->bytes_mapped;
+  out_stats->bytes_requested = mmap_impl->bytes_requested;
+  out_stats->live_allocations = mmap_impl->live_allocations;
 }
 
 /** @brief O(1) bytes currently held from the OS. */

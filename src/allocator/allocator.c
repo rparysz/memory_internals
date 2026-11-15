@@ -24,16 +24,18 @@
  *   |   owns `impl` (its own private state) + bytes_mapped       |
  *   +-----------------------------------------------------------+
  *
- * Ownership split: the backend owns bytes_mapped (strategy-specific); the
- * orchestrator owns live_allocations + bytes_requested (pure API arithmetic) and
- * is the SOLE writer of the public mem_stats_t (see mem_get_stats). Backends get
- * only their opaque `impl`, never this handle.
+ * Ownership split: each backend owns ALL of its own statistics -- bytes_mapped,
+ * bytes_in_use, live_allocations and bytes_requested -- and reports them through
+ * get_stats (backend_stats_t). The orchestrator is a pure aggregator: it assembles
+ * the public mem_stats_t from the backend's snapshot and keeps no hot counters of
+ * its own (so a thread-safe backend like tcache can shard those counters per-thread
+ * instead of contending on a shared one). Backends get only their opaque `impl`,
+ * never this handle.
  */
 
 #include "mem/allocator.h"
 #include "backend.h"
 #include "log.h"
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,8 +53,6 @@ struct mem_allocator_t
 {
   const mem_backend_api_t* backend_api;
   void* impl;
-  _Atomic size_t mem_allocations;
-  _Atomic size_t bytes_requested;
 };
 
 /**
@@ -240,7 +240,6 @@ mem_allocator_t* mem_create(const mem_backend_id_t id)
 
   a->backend_api = backend_api;
   a->impl = backend_impl;
-  a->mem_allocations = a->bytes_requested = 0;
 
   return a;
 }
@@ -278,29 +277,18 @@ void* mem_alloc(mem_allocator_t* a, size_t size)
     return NULL;
   }
 
-  a->mem_allocations++;
-  a->bytes_requested += size;
-
   return p;
 }
 
 void mem_free(mem_allocator_t* a, void* ptr)
 {
-  size_t n;
-
   if (a == NULL)
   {
     LOG_ERR("Given allocator handle is NULL");
     return;
   }
 
-  n = a->backend_api->free(a->impl, ptr);
-
-  if (n > 0)
-  {
-    a->mem_allocations--;
-    a->bytes_requested -= n;
-  }
+  a->backend_api->free(a->impl, ptr);
 }
 
 void mem_get_stats(mem_allocator_t* a, mem_stats_t* out_stats)
@@ -322,24 +310,27 @@ void mem_get_stats(mem_allocator_t* a, mem_stats_t* out_stats)
   a->backend_api->get_stats(a->impl, &bs);
 
   *out_stats = (mem_stats_t){0};
-  out_stats->live_allocations = a->mem_allocations;
+  out_stats->live_allocations = bs.live_allocations;
   out_stats->bytes_mapped = bs.bytes_mapped;
   out_stats->free_blocks = bs.free_blocks;
   out_stats->largest_free = bs.largest_free;
   out_stats->total_free = bs.total_free;
-  out_stats->bytes_requested = a->bytes_requested;
+  out_stats->bytes_requested = bs.bytes_requested;
   out_stats->bytes_in_use = bs.bytes_in_use;
 }
 
 size_t mem_live_allocations(const mem_allocator_t* a)
 {
+  backend_stats_t bs = {0};
+
   if (a == NULL)
   {
     LOG_ERR("Given allocator handle is NULL");
     return 0;
   }
 
-  return a->mem_allocations;
+  a->backend_api->get_stats(a->impl, &bs);
+  return bs.live_allocations;
 }
 
 size_t mem_bytes_mapped(const mem_allocator_t* a)

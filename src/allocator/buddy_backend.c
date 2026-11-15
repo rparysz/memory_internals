@@ -136,6 +136,8 @@ typedef struct
   uint8_t* arena_base;
   block_t* free_lists[MAX_ORDER + 1];
   size_t bytes_in_use;
+  size_t live_allocations;
+  size_t bytes_requested;
 } buddy_impl_t;
 
 // ------------------------------------------------------------------------------------------------
@@ -526,6 +528,8 @@ static void* buddy_alloc(void* impl, size_t size)
   block->magic = BLOCK_MAGIC(block);
 
   buddy_impl->bytes_in_use += size_from_order(req_order);
+  buddy_impl->live_allocations++;
+  buddy_impl->bytes_requested += size;
 
   return payload_of(block);
 }
@@ -574,9 +578,11 @@ static size_t buddy_free(void* impl, void* ptr)
     return 0;
   }
 
-  buddy_impl->bytes_in_use -= size_from_order(block->order);
-
   freed_size = block->user_size;
+  buddy_impl->bytes_in_use -= size_from_order(block->order);
+  buddy_impl->bytes_requested -= freed_size;
+  buddy_impl->live_allocations--;
+
   block = merge_up(buddy_impl, block);
   block->is_free = true;
   list_push(buddy_impl, block);
@@ -614,6 +620,8 @@ static void buddy_get_stats(void* impl, backend_stats_t* out_stats)
   *out_stats = (backend_stats_t){0};
   out_stats->bytes_mapped = BUDDY_ARENA_SIZE + sizeof(buddy_impl_t);
   out_stats->bytes_in_use = buddy_impl->bytes_in_use;
+  out_stats->live_allocations = buddy_impl->live_allocations;
+  out_stats->bytes_requested = buddy_impl->bytes_requested;
 
   for (order = 0; order < (MAX_ORDER + 1); order++)
   {

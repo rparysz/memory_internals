@@ -79,7 +79,6 @@
  */
 
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -142,9 +141,12 @@ typedef struct tcache_impl tcache_impl_t;
 typedef struct thread_cache
 {
   block_t* list[NUM_CLASSES];    ///< per-class LIFO free lists (lock-free; this thread only)
-  size_t count[NUM_CLASSES];     ///< per-class depth; drives the CACHE_CAP flush decision
   tcache_impl_t* owner;          ///< back-pointer so the destructor can reach the central pool
   struct thread_cache* reg_next; ///< intrusive link in owner->registry (guarded by owner->lock)
+  size_t count[NUM_CLASSES];     ///< per-class depth; drives the CACHE_CAP flush decision
+  int64_t live_allocations;
+  int64_t bytes_requested;
+  int64_t bytes_in_use;
 } thread_cache_t;
 
 /**
@@ -158,9 +160,11 @@ struct tcache_impl
   uint8_t* bump;                           ///< next un-carved byte; [base, bump) is carved
   block_t* central_free_list[NUM_CLASSES]; ///< shared per-class free lists (mutex-guarded)
   pthread_mutex_t lock;                    ///< guards the central lists, bump, and the registry
-  _Atomic size_t bytes_in_use;             ///< live block bytes served (header + payload)
   pthread_key_t tsd_key;                   ///< per-thread cache pointer + thread-exit destructor
   thread_cache_t* registry;                ///< LIFO list of every live cache (guarded by lock)
+  int64_t retired_live_allocations;
+  int64_t retired_bytes_requested;
+  int64_t retired_bytes_in_use;
 };
 
 /** @brief Per-block header size, rounded up so the payload after it stays MEM_ALIGN-aligned. */
@@ -491,6 +495,11 @@ static void cache_destructor(void* arg)
   tcache_impl_t* impl = c->owner;
 
   pthread_mutex_lock(&impl->lock);
+
+  impl->retired_bytes_in_use += c->bytes_in_use;
+  impl->retired_live_allocations += c->live_allocations;
+  impl->retired_bytes_requested += c->bytes_requested;
+
   flush_all_to_central(c);
   unregister_cache(impl, c);
   pthread_mutex_unlock(&impl->lock);
@@ -627,7 +636,10 @@ static void* tcache_alloc(void* impl, size_t size)
 
   block->user_size = size;
   block->is_free = false;
-  tcache_impl->bytes_in_use += block_size_for_class(class_idx);
+
+  cache->live_allocations++;
+  cache->bytes_requested = (int64_t) size;
+  cache->bytes_in_use += (int64_t) block_size_for_class(class_idx);
 
   return payload_of(block);
 }
@@ -672,7 +684,6 @@ static size_t tcache_free(void* impl, void* ptr)
   class_idx = block->class_idx;
   user_size = block->user_size;
   block->is_free = true;
-  tcache_impl->bytes_in_use -= block_size_for_class(class_idx);
 
   cache = get_cache(tcache_impl);
 
@@ -693,6 +704,10 @@ static size_t tcache_free(void* impl, void* ptr)
     flush_to_central(tcache_impl, cache, class_idx);
   }
 
+  cache->live_allocations--;
+  cache->bytes_requested -= (int64_t) user_size;
+  cache->bytes_in_use -= (int64_t) block_size_for_class(class_idx);
+
   return user_size;
 }
 
@@ -709,6 +724,7 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
   thread_cache_t* cache;
   block_t* block;
   size_t payload_size, uncarved_size;
+  int64_t live_allocations, bytes_requested, bytes_inuse;
   uint8_t class_idx;
 
   if (!tcache_impl)
@@ -724,9 +740,7 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
-
   out_stats->bytes_mapped = TCACHE_ARENA_SIZE + sizeof(tcache_impl_t);
-  out_stats->bytes_in_use = tcache_impl->bytes_in_use;
 
   pthread_mutex_lock(&tcache_impl->lock);
 
@@ -747,9 +761,17 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
     }
   }
 
+  live_allocations = tcache_impl->retired_live_allocations;
+  bytes_requested = tcache_impl->retired_bytes_requested;
+  bytes_inuse = tcache_impl->retired_bytes_in_use;
+
   // Get stats from the entire registry
   for (cache = tcache_impl->registry; cache; cache = cache->reg_next)
   {
+    live_allocations += cache->live_allocations;
+    bytes_requested += cache->bytes_requested;
+    bytes_inuse += cache->bytes_in_use;
+
     for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
     {
       payload_size = payload_size_for_class(class_idx);
@@ -771,6 +793,9 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
 
   uncarved_size = (size_t) (get_arena_end(tcache_impl) - tcache_impl->bump);
   out_stats->total_free += uncarved_size;
+  out_stats->live_allocations = (size_t) live_allocations;
+  out_stats->bytes_requested = (size_t) bytes_requested;
+  out_stats->bytes_in_use = (size_t) bytes_inuse;
 
   if (uncarved_size > out_stats->largest_free)
   {

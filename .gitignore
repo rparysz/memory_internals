@@ -38,3 +38,5 @@ __pycache__/
 *.swo
 .DS_Store
 
+results/bench_*.json
+bench_results.json

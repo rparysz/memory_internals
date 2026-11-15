@@ -11,6 +11,7 @@
 #include "mem/allocator.h"
 #include <benchmark/benchmark.h>
 #include <cstddef>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -99,5 +100,79 @@ BENCHMARK_CAPTURE(bm_alloc_free, next_fit, MEM_BACKEND_ID_FREELIST_NEXTFIT);
 BENCHMARK_CAPTURE(bm_alloc_free, buddy, MEM_BACKEND_ID_BUDDY);
 BENCHMARK_CAPTURE(bm_alloc_free, slab, MEM_BACKEND_ID_SLAB);
 BENCHMARK_CAPTURE(bm_alloc_free, tcache, MEM_BACKEND_ID_TCACHE);
+
+// ---------------------------------------------------------------------------
+// Scaling: the whole reason the thread cache exists.
+//
+// One allocator is SHARED by N threads, each doing a fixed-size alloc/free in a
+// tight loop (steady state: the block bounces in the thread cache, so tcache
+// never touches its central lock after warmup). Google Benchmark runs the body
+// on N threads (->Threads(n)) and reports aggregate throughput; UseRealTime()
+// makes it wall-clock (not summed CPU), which is what "does it scale" needs.
+//
+//   tcache          -> lock-free per thread; per-op time ~flat as N rises (scales)
+//   slab + 1 mutex  -> the naive "make a fast allocator thread-safe" baseline:
+//                      every call serializes on one global lock (degrades with N)
+//
+// Expect tcache to be a touch SLOWER at 1 thread (no contention to amortise), and
+// to pull ahead as N grows -- the crossover is the result.
+//
+// NOTE: only tcache is thread-safe internally; the slab is made safe here ONLY by
+// the external mutex, purely as a comparison baseline.
+// ---------------------------------------------------------------------------
+
+static void bm_tcache_mt(benchmark::State& state)
+{
+  static mem_allocator_t* alloc;
+
+  if (state.thread_index() == 0)
+  {
+    alloc = mem_create(MEM_BACKEND_ID_TCACHE);
+  }
+
+  for (auto _ : state)
+  {
+    void* p = mem_alloc(alloc, 64);
+    benchmark::DoNotOptimize(p);
+    mem_free(alloc, p);
+  }
+
+  if (state.thread_index() == 0)
+  {
+    mem_destroy(alloc);
+  }
+}
+BENCHMARK(bm_tcache_mt)->Threads(1)->Threads(2)->Threads(4)->Threads(8)->UseRealTime();
+
+static void bm_slab_global_lock_mt(benchmark::State& state)
+{
+  static mem_allocator_t* alloc;
+  static std::mutex m;
+
+  if (state.thread_index() == 0)
+  {
+    alloc = mem_create(MEM_BACKEND_ID_SLAB);
+  }
+
+  for (auto _ : state)
+  {
+    void* p;
+    {
+      std::lock_guard<std::mutex> lk(m);
+      p = mem_alloc(alloc, 64);
+    }
+    benchmark::DoNotOptimize(p);
+    {
+      std::lock_guard<std::mutex> lk(m);
+      mem_free(alloc, p);
+    }
+  }
+
+  if (state.thread_index() == 0)
+  {
+    mem_destroy(alloc);
+  }
+}
+BENCHMARK(bm_slab_global_lock_mt)->Threads(1)->Threads(2)->Threads(4)->Threads(8)->UseRealTime();
 
 BENCHMARK_MAIN();
