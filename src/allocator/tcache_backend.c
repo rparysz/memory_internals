@@ -638,7 +638,7 @@ static void* tcache_alloc(void* impl, size_t size)
   block->is_free = false;
 
   cache->live_allocations++;
-  cache->bytes_requested = (int64_t) size;
+  cache->bytes_requested += (int64_t) size;
   cache->bytes_in_use += (int64_t) block_size_for_class(class_idx);
 
   return payload_of(block);
