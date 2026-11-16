@@ -40,13 +40,19 @@
  *   free_lists[ci] -> [blk] -> [blk] -> [blk] -> ... -> NULL   (singly-linked, LIFO)
  *                     \________ one carved slab's worth ______/
  *
- * One block (in-place header; links valid only while free):
+ * One block. The 16 B header holds only what free() needs; the free-list `next` link lives
+ * in the FIRST WORD OF THE PAYLOAD (a free block has no user data there), so an allocated
+ * block pays only the header -- the glibc fd-in-chunk trick (header 32 B -> 16 B):
  *
- *   +------------------+--------------------------------+
- *   | block_t header   |   payload (user bytes)         |
- *   +------------------+--------------------------------+
- *   |<-BLOCK_HEADER_SZ>|<--- payload_size_for_class --->|
- *                      ^ returned to caller (MEM_ALIGN-aligned)
+ *   allocated:  +----------------+---------------------------------+
+ *               | block_t hdr 16 |   payload (user bytes)          |
+ *               +----------------+---------------------------------+
+ *               ^ block          ^ payload_of(b): returned to caller (MEM_ALIGN-aligned)
+ *
+ *   free:       +----------------+-----------+---------------------+
+ *               | block_t hdr 16 | next link | (unused)            |
+ *               +----------------+-----------+---------------------+
+ *                                ^ next_slot(b) = payload start; holds the mangled link
  *
  * TRADE-OFFS (vs the coalescing backends):
  *   + O(1) alloc/free, no search, and low INTERNAL fragmentation (16 B spacing
@@ -56,9 +62,10 @@
  *     free blocks can be stranded when demand shifts to other classes (class
  *     stranding); a fully-free slab is never reclaimed in this v1.
  *
- * Lists are singly-linked (front push/pop only, no middle removal), so no prev
- * link and no safe-linking is needed. `magic` + `is_free` catch foreign/corrupt
- * pointers and double-free (a double-free here would otherwise cycle the list).
+ * Lists are singly-linked (front push/pop only, no middle removal). The `next` link is
+ * XOR-mangled (safe-linking) and stored in the free block's payload via next_slot(), so it
+ * costs no header bytes. `magic` + `is_free` catch foreign/corrupt pointers and double-free
+ * (a double-free here would otherwise cycle the list).
  */
 
 #include <stdbool.h>
@@ -94,14 +101,14 @@ _Static_assert(CLASS_SPACING % MEM_ALIGN == 0, "class spacing must keep slab blo
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief In-place header at the base of every block. `next` is the free-list link (XOR-mangled,
- *        valid only while free); `user_size` is the caller's requested size (returned by free);
- *        `class_idx` names the block's size class so free finds the right list; `magic` + `is_free`
- *        catch foreign/corrupt pointers and double-free (which would otherwise cycle the list).
+ * @brief Persistent in-place header (16 B) -- only what free() needs: `user_size` (caller's requested
+ *        size, returned by free), `class_idx` (which class list free pushes to), and `magic` + `is_free`
+ *        (foreign/corrupt and double-free guards). The free-list link is NOT here -- a free block keeps
+ *        it in the first word of its payload (see next_slot), so an allocated block carries only this
+ *        header. The link is valid only while the block is free.
  */
 typedef struct block
 {
-  struct block* next;
   size_t user_size;
   uint32_t magic;
   uint8_t class_idx;
@@ -123,8 +130,11 @@ typedef struct
   size_t bytes_requested;
 } slab_impl_t;
 
-/** @brief Per-block header size, rounded up so the payload after it stays MEM_ALIGN-aligned. */
+/** @brief Persistent header size (sizeof(block_t) rounded to MEM_ALIGN = 16). The free-list link is NOT
+ *         counted here -- it overlaps the payload of a free block (see next_slot). */
 #define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
+
+_Static_assert(CLASS_SPACING >= sizeof(block_t*), "free-link list must fit in the smallest class payload");
 
 // ------------------------------------------------------------------------------------------------
 // Pointer safety (safe-linking)
@@ -143,16 +153,25 @@ static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
 }
 
-/** @brief Reveal b's next link (raw pointer or NULL). */
-static block_t* get_next(block_t* b)
+/** @brief Where a FREE block keeps its list link: the first word of its payload
+ * (free -> unused by user). */
+static inline block_t** next_slot(block_t* b)
 {
-  return protect_ptr(&b->next, b->next);
+  return (block_t**) ((uint8_t*) b + BLOCK_HEADER_SIZE);
 }
 
-/** @brief Store @p next into b's next link, mangled with &b->next. */
+/** @brief Reveal b's next link, read from the payload slot (raw pointer or NULL). */
+static block_t* get_next(block_t* b)
+{
+  block_t** next = next_slot(b);
+  return protect_ptr(next, *next);
+}
+
+/** @brief Store @p next into b's payload link slot, mangled with the slot's address. */
 static void set_next(block_t* b, block_t* next)
 {
-  b->next = protect_ptr(&b->next, next);
+  block_t** nextslot = next_slot(b);
+  *nextslot = protect_ptr(nextslot, next);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -187,7 +206,8 @@ static size_t block_size_for_class(uint8_t class_idx)
   return BLOCK_HEADER_SIZE + payload_size_for_class(class_idx);
 }
 
-/** @brief The user pointer for a block: just past its header (MEM_ALIGN-aligned). */
+/** @brief The user pointer: just past the 16 B header (MEM_ALIGN-aligned). For a FREE block the first
+ *         word here holds the list link (next_slot); for an allocated block it's all the user's. */
 static void* payload_of(block_t* b)
 {
   return (uint8_t*) b + BLOCK_HEADER_SIZE;
