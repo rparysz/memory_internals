@@ -118,16 +118,17 @@ _Static_assert(CLASS_SPACING % MEM_ALIGN == 0, "class spacing must keep slab blo
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief In-place block header (identical to slab's). Sits at the block's front; the `next`
- *        link is live only while the block is free (parked on a thread cache or central list).
+ * @brief Persistent in-place header (16 B, identical to slab's) -- only what free() needs. The free-list
+ *        link is NOT here; a free block keeps it in the first word of its payload (see next_slot), so an
+ *        allocated block carries only this header. The link is valid only while the block is free (parked
+ *        on a thread cache or the central list).
  */
 typedef struct block
 {
-  struct block* next; ///< safe-linked free-list link (mangled; valid only while free)
-  size_t user_size;   ///< exact bytes the caller requested (free returns it)
-  uint32_t magic;     ///< address-derived guard, checked first in free
-  uint8_t class_idx;  ///< size class this block was carved for
-  bool is_free;       ///< double-free guard: is it already on a list?
+  size_t user_size;  ///< exact bytes the caller requested (free returns it)
+  uint32_t magic;    ///< address-derived guard, checked first in free
+  uint8_t class_idx; ///< size class this block was carved for
+  bool is_free;      ///< double-free guard: is it already on a list?
 } block_t;
 
 /** @brief Forward declaration: thread_cache_t and tcache_impl reference each other (see file header). */
@@ -167,8 +168,11 @@ struct tcache_impl
   int64_t retired_bytes_in_use;
 };
 
-/** @brief Per-block header size, rounded up so the payload after it stays MEM_ALIGN-aligned. */
+/** @brief Persistent header size (sizeof(block_t) rounded to MEM_ALIGN = 16). The free-list link is NOT
+ *         counted here -- it overlaps the payload of a free block (see next_slot). */
 #define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
+
+_Static_assert(CLASS_SPACING >= sizeof(block_t*), "free-link list must fit in the smallest class payload");
 
 // ------------------------------------------------------------------------------------------------
 // Pointer safety (safe-linking)
@@ -187,16 +191,25 @@ static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
 }
 
-/** @brief Reveal b's next link (raw pointer or NULL). */
-static block_t* get_next(block_t* b)
+/** @brief Where a FREE block keeps its list link: the first word of its payload
+ * (free -> unused by user). */
+static inline block_t** next_slot(block_t* b)
 {
-  return protect_ptr(&b->next, b->next);
+  return (block_t**) ((uint8_t*) b + BLOCK_HEADER_SIZE);
 }
 
-/** @brief Store @p next into b's next link, mangled with &b->next. */
+/** @brief Reveal b's next link, read from the payload slot (raw pointer or NULL). */
+static block_t* get_next(block_t* b)
+{
+  block_t** next = next_slot(b);
+  return protect_ptr(next, *next);
+}
+
+/** @brief Store @p next into b's payload link slot, mangled with the slot's address. */
 static void set_next(block_t* b, block_t* next)
 {
-  b->next = protect_ptr(&b->next, next);
+  block_t** nextslot = next_slot(b);
+  *nextslot = protect_ptr(nextslot, next);
 }
 
 // ------------------------------------------------------------------------------------------------
