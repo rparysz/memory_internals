@@ -54,26 +54,30 @@
  * One block (header in-place at the block base; size is IMPLIED by the order,
  * never stored -- that is buddy's economy):
  *
- *   block
- *   |
- *   v
- *   +------------------+--------------------------------------+
- *   | block_t header   |   payload (user bytes)               |
- *   +------------------+--------------------------------------+
- *   |<-- HEADER_SIZE ->|
- *                      ^ returned to caller (MEM_ALIGN-aligned)
- *   |<------------------ size_from_order(order) -------------->|
+ * The 16 B header holds only what's needed while allocated; the free-list links live in the
+ * payload of a FREE block (unused there), so an allocated block pays only the header:
  *
- * Free-list links (next/prev) live inside free blocks and are XOR-mangled
- * (safe-linking); the free_lists[] head slots are kept raw. Links are
- * meaningful only while the block is free.
+ *   allocated:
+ *   +----------------+--------------------------------------+
+ *   | block_t hdr 16 |   payload (user bytes)               |
+ *   +----------------+--------------------------------------+
+ *                    ^ returned to caller (MEM_ALIGN-aligned)
+ *   |<-------------- size_from_order(order) --------------->|
+ *
+ *   free:
+ *   +----------------+-----------+-----------+--------------+
+ *   | block_t hdr 16 | prev link | next link |  (unused)    |
+ *   +----------------+-----------+-----------+--------------+
+ *                    ^ prev_slot/next_slot = payload words 0,1 (XOR-mangled, safe-linking)
+ *
+ * The free_lists[] head slots are kept raw. Links are meaningful only while the block is free.
  *
  * Invariants:
  *   - a block of order k sits at an offset that is a multiple of its size
  *     (guaranteed by splitting aligned parents) -> the XOR buddy math is valid
  *   - every block base holds a valid block_t header (free or allocated), so
  *     reading buddy->order / buddy->is_free during merge is always safe
- *   - payload is MEM_ALIGN-aligned (HEADER_SIZE rounded up; arena_base aligned)
+ *   - payload is MEM_ALIGN-aligned (BLOCK_HEADER_SIZE rounded up; arena_base aligned)
  */
 
 #include "backend.h"
@@ -108,17 +112,15 @@ _Static_assert(MAX_ORDER < INVALID_ORDER, "order must fit below INVALID_ORDER");
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief In-place header at the base of every block, free or allocated.
- *        The block's size is NOT stored -- it is implied by `order` (size_from_order).
- *        `prev`/`next` are the free-list links, valid and XOR-mangled only while the
- *        block is free; `user_size` is the caller's requested size, kept so free can
- *        return it. `magic` is set on allocation and rechecked at free to catch
- *        foreign or corrupt pointers.
+ * @brief Persistent in-place header (16 B) at the base of every block, free or allocated. The block's
+ *        size is NOT stored -- it is implied by `order` (size_from_order). The free-list links `prev`/`next`
+ *        are NOT here; a free block keeps them in the first two words of its payload (see prev_slot/
+ *        next_slot), so an allocated block carries only this header. `user_size` is the caller's requested
+ *        size (returned by free); `magic` is set on alloc and rechecked at free to catch foreign/corrupt
+ *        pointers. Links are valid only while the block is free.
  */
 typedef struct block
 {
-  struct block* prev;
-  struct block* next;
   size_t user_size;
   uint32_t magic;
   uint8_t order;
@@ -144,11 +146,13 @@ typedef struct
 // Constants continuation
 // ------------------------------------------------------------------------------------------------
 
-/** @brief Per-block header size, rounded up so the payload after it stays MEM_ALIGN'ed. */
-#define HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
-_Static_assert(HEADER_SIZE % MEM_ALIGN == 0, "payload must be MEM_ALIGN'ed");
-/** @brief Order-0 must hold the header and still leave payload (needs HEADER_SIZE, so asserted here). */
-_Static_assert(HEADER_SIZE < MIN_BLOCK, "order-0 block must leave room for payload");
+/** @brief Persistent header size (sizeof(block_t) rounded to MEM_ALIGN = 16). The prev/next links are NOT
+ *         counted here -- they overlap the payload of a free block (see prev_slot/next_slot). */
+#define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
+_Static_assert(BLOCK_HEADER_SIZE % MEM_ALIGN == 0, "payload must be MEM_ALIGN'ed");
+/** @brief Order-0 must hold the header and still leave payload (needs BLOCK_HEADER_SIZE, so asserted here). */
+_Static_assert(BLOCK_HEADER_SIZE < MIN_BLOCK, "order-0 block must leave room for payload");
+_Static_assert(MIN_BLOCK - BLOCK_HEADER_SIZE >= 2 * sizeof(block_t*), "free block payload must hold both prev+next links");
 
 // ------------------------------------------------------------------------------------------------
 // Pointer safety (safe-linking)
@@ -167,24 +171,42 @@ static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
 }
 
+/** @brief A FREE block's prev link slot: payload word 0 (unused by the user while free). */
+static inline block_t** prev_slot(block_t* b)
+{
+  return (block_t**) ((uint8_t*) b + BLOCK_HEADER_SIZE);
+}
+
+/** @brief A FREE block's next link slot: payload word 1 (unused by the user while free). */
+static inline block_t** next_slot(block_t* b)
+{
+  return (block_t**) ((uint8_t*) b + BLOCK_HEADER_SIZE + sizeof(block_t*));
+}
+
+/** @brief Reveal b's next link, read from the payload slot (raw pointer or NULL). */
 static block_t* get_next(block_t* b)
 {
-  return protect_ptr(&b->next, b->next);
+  block_t** next = next_slot(b);
+  return protect_ptr(next, *next);
+}
+
+/** @brief Store @p next into b's payload link slot, mangled with the slot's address. */
+static void set_next(block_t* b, block_t* next)
+{
+  block_t** nextslot = next_slot(b);
+  *nextslot = protect_ptr(nextslot, next);
 }
 
 static block_t* get_prev(block_t* b)
 {
-  return protect_ptr(&b->prev, b->prev);
-}
-
-static void set_next(block_t* b, block_t* next)
-{
-  b->next = protect_ptr(&b->next, next);
+  block_t** prevslot = prev_slot(b);
+  return protect_ptr(prevslot, *prevslot);
 }
 
 static void set_prev(block_t* b, block_t* prev)
 {
-  b->prev = protect_ptr(&b->prev, prev);
+  block_t** prevslot = prev_slot(b);
+  *prevslot = protect_ptr(prevslot, prev);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -197,12 +219,12 @@ static void set_prev(block_t* b, block_t* prev)
  * @param size requested payload bytes.
  * @return an order in [0, MAX_ORDER], or INVALID_ORDER if cannot be satisfied
  *
- * need = size + HEADER_SIZE, because the block must cover the header too.
+ * need = size + BLOCK_HEADER_SIZE, because the block must cover the header too.
  * The smallest power of two >= need, as an exponent, is `width - clz(need - 1)`.
  * the `- 1` makes an exact power land on itself instead of one order up.
  * Subtracting MIN_ORDER_BITS (= log2(MIN_BLOCK)) turns that exponent into an
  * order. The oversize guard up front doubles as the overflow guard for
- * `size + HEADER_SIZE` and rules out the clz(0) UB; `need <= MIN_BLOCK`
+ * `size + BLOCK_HEADER_SIZE` and rules out the clz(0) UB; `need <= MIN_BLOCK`
  * short-circuits to order 0 (and keeps the subtraction from underflowing).
  */
 static uint8_t order_from_size(size_t size)
@@ -215,7 +237,7 @@ static uint8_t order_from_size(size_t size)
     return INVALID_ORDER;
   }
 
-  need = size + HEADER_SIZE;
+  need = size + BLOCK_HEADER_SIZE;
 
   if (need <= MIN_BLOCK)
   {
@@ -239,12 +261,12 @@ static size_t size_from_order(uint8_t order)
  *         get_stats reports free space in these caller-visible terms. */
 static size_t get_payload_size(size_t order)
 {
-  return size_from_order(order) - HEADER_SIZE;
+  return size_from_order(order) - BLOCK_HEADER_SIZE;
 }
 
 static void* payload_of(block_t* b)
 {
-  return (uint8_t*) b + HEADER_SIZE;
+  return (uint8_t*) b + BLOCK_HEADER_SIZE;
 }
 
 /**
@@ -537,7 +559,7 @@ static void* buddy_alloc(void* impl, size_t size)
 /**
  * @brief Free @p ptr: recover its block, coalesce upward, return it to the lists.
  *
- * Recover the header (ptr - HEADER_SIZE), then validate in order: magic first
+ * Recover the header (ptr - BLOCK_HEADER_SIZE), then validate in order: magic first
  * (foreign / corrupt pointer), then is_free (double free). Capture user_size
  * BEFORE merging -- merge_up may relocate the block to a lower-addressed buddy
  * whose user_size is stale. Then merge_up, mark the surviving block free, and
@@ -565,7 +587,7 @@ static void buddy_free(void* impl, void* ptr)
     return;
   }
 
-  block = (block_t*) ((uint8_t*) ptr - HEADER_SIZE);
+  block = (block_t*) ((uint8_t*) ptr - BLOCK_HEADER_SIZE);
 
   if (block->magic != BLOCK_MAGIC(block))
   {
