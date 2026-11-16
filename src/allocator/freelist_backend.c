@@ -23,26 +23,27 @@
  *                     first block                                     arena_end
  *                     (= base + IMPL_SIZE)                   (= base + arena_size)
  *
- * One block (block->size counts the WHOLE block, header + payload + footer):
+ * One block (block->size counts the WHOLE block, header + payload + footer). The free-list links
+ * (prev/next) live in a FREE block's payload (words 0,1) -- an allocated block's payload is all the
+ * user's, so the links cost no persistent header bytes:
  *
- *   block
- *   |
- *   v
- *   +------------------+----------------------------+------------------+
- *   | block_t header   |   payload (user bytes)     | footer_t         |
- *   +------------------+----------------------------+------------------+
- *   |<-BLOCK_HEADER_SZ>|                            |<-- FOOTER_SIZE ->|
+ *   allocated:
+ *   +----------------+----------------------------+------------------+
+ *   | block_t hdr 32 |   payload (user bytes)     | footer_t         |
+ *   +----------------+----------------------------+------------------+
+ *                    ^ payload_of(b)              ^ footer (get_own_footer)
  *   |<----------------------- block->size ---------------------------->|
- *                      ^                            ^
- *                 payload_of(b)           footer at b + size - FOOTER_SIZE
- *                 (= b + BLOCK_HEADER_SIZE)         (via get_own_footer)
+ *
+ *   free:
+ *   +----------------+-----------+-----------+-----+------------------+
+ *   | block_t hdr 32 | prev link | next link | ... | footer_t         |
+ *   +----------------+-----------+-----------+-----+------------------+
+ *                    ^ prev_slot/next_slot = payload words 0,1 (XOR-mangled, safe-linking)
  *
  * Boundary tags: the footer mirrors block->size, so the block to the LEFT can
  * be found from its footer at (b - FOOTER_SIZE) -> that's get_prev_footer.
  * The block to the RIGHT is just (b + block->size) -> next_physical.
- *
- * Free-list links (next/prev) live inside free blocks and are XOR-mangled
- * (safe-linking). free_head is kept raw. Links are meaningful only while free.
+ * free_head is kept raw. Links are meaningful only while the block is free.
  *
  * Invariants:
  *   - header.size == footer.size           (update_block_size writes both)
@@ -79,15 +80,16 @@ typedef enum
 } freelist_policy_t;
 
 /**
- * @brief In-arena header at the start of every block. Layout is
- *        [block_t | payload | footer_t]; links are valid only while free.
+ * @brief Persistent in-arena header (32 B) at the start of every block; layout is
+ *        [block_t | payload | footer_t]. The free-list links are NOT here -- a free block keeps
+ *        prev/next in the first two words of its payload (see prev_slot/next_slot), so an allocated
+ *        block carries only this header. `size` (total block bytes) and the footer persist always
+ *        (coalescing needs them); the links are valid only while the block is free.
  */
 typedef struct block
 {
   size_t size;      ///< total block bytes: header + payload + footer
   size_t user_size; ///< bytes the caller requested (returned by free())
-  struct block* prev;
-  struct block* next;
   uint32_t magic;
   bool is_free;
 } block_t;
@@ -121,7 +123,8 @@ typedef struct
 
 /** @brief Bytes the arena is mmap'd with (1 MiB). */
 #define FREE_LIST_ARENA_SIZE (1024 * 1024)
-/** @brief Block header size, rounded up so the payload stays max-aligned. */
+/** @brief Persistent header size (sizeof(block_t) rounded to MEM_ALIGN = 32). The prev/next links are
+ *         NOT counted here -- they overlap the payload of a free block (see prev_slot/next_slot). */
 #define BLOCK_HEADER_SIZE MEM_ALIGN_UP(sizeof(block_t), MEM_ALIGN)
 /** @brief Footer (boundary tag) size, rounded up to keep block boundaries aligned. */
 #define FOOTER_SIZE MEM_ALIGN_UP(sizeof(footer_t), MEM_ALIGN)
@@ -130,6 +133,7 @@ typedef struct
 
 _Static_assert(BLOCK_HEADER_SIZE % MEM_ALIGN == 0, "payload must be max-aligned");
 _Static_assert(IMPL_SIZE % MEM_ALIGN == 0, "impl_size must be max-aligned");
+_Static_assert(MEM_ALIGN >= 2 * sizeof(block_t*), "a free block's payload (>= MEM_ALIGN) must hold both prev+next links");
 
 // ------------------------------------------------------------------------------------------------
 // Pointer safety (safe-linking)
@@ -148,24 +152,42 @@ static inline block_t* protect_ptr(void* field_addr, block_t* ptr)
   return (block_t*) (((uintptr_t) field_addr >> 12) ^ (uintptr_t) ptr);
 }
 
+/** @brief A FREE block's prev link slot: payload word 0 (unused by the user while free). */
+static inline block_t** prev_slot(block_t* b)
+{
+  return (block_t**) ((uint8_t*) b + BLOCK_HEADER_SIZE);
+}
+
+/** @brief A FREE block's next link slot: payload word 1 (unused by the user while free). */
+static inline block_t** next_slot(block_t* b)
+{
+  return (block_t**) ((uint8_t*) b + BLOCK_HEADER_SIZE + sizeof(block_t*));
+}
+
+/** @brief Reveal b's next link, read from the payload slot (raw pointer or NULL). */
 static block_t* get_next(block_t* b)
 {
-  return protect_ptr(&b->next, b->next);
+  block_t** next = next_slot(b);
+  return protect_ptr(next, *next);
+}
+
+/** @brief Store @p next into b's payload link slot, mangled with the slot's address. */
+static void set_next(block_t* b, block_t* next)
+{
+  block_t** nextslot = next_slot(b);
+  *nextslot = protect_ptr(nextslot, next);
 }
 
 static block_t* get_prev(block_t* b)
 {
-  return protect_ptr(&b->prev, b->prev);
-}
-
-static void set_next(block_t* b, block_t* next)
-{
-  b->next = protect_ptr(&b->next, next);
+  block_t** prevslot = prev_slot(b);
+  return protect_ptr(prevslot, *prevslot);
 }
 
 static void set_prev(block_t* b, block_t* prev)
 {
-  b->prev = protect_ptr(&b->prev, prev);
+  block_t** prevslot = prev_slot(b);
+  *prevslot = protect_ptr(prevslot, prev);
 }
 
 // ------------------------------------------------------------------------------------------------
