@@ -40,8 +40,13 @@ add_library(mem_alloc
   src/allocator/slab_backend.c
   src/allocator/tcache_backend.c)
 
+add_library(vm_inspect
+  src/vm/vm_inspect.c
+)
+
 target_link_libraries(mem_alloc PUBLIC Threads::Threads)
 target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(vm_inspect PUBLIC ${CMAKE_SOURCE_DIR}/include)
 
 # Correctness tests (C++, plain asserts, run via ctest).
 enable_testing()
@@ -60,8 +65,10 @@ target_link_libraries(test_allocator PRIVATE
 # Fragmentation comparison accross placement policies
 add_executable(fragmentation bench/fragmentation.cpp)
 add_executable(alloc_bench bench/alloc_bench.cpp)
+add_executable(vm_demo bench/vm_demo.cpp)
 target_link_libraries(fragmentation PRIVATE mem_alloc)
 target_link_libraries(alloc_bench PRIVATE benchmark::benchmark mem_alloc)
+target_link_libraries(vm_demo PRIVATE mem_alloc vm_inspect)
 
 gtest_discover_tests(test_allocator)
 
