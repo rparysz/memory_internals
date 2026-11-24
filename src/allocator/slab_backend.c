@@ -263,7 +263,7 @@ static block_t* list_pop(slab_impl_t* impl, uint8_t class_idx)
 static bool refill_class(slab_impl_t* impl, uint8_t class_idx)
 {
   size_t bsz = block_size_for_class(class_idx);
-  size_t n = SLAB_SIZE / bsz;
+  size_t i, n = SLAB_SIZE / bsz;
   uint8_t* arena_end = get_arena_end(impl);
   block_t* block;
 
@@ -272,7 +272,7 @@ static bool refill_class(slab_impl_t* impl, uint8_t class_idx)
     return false;
   }
 
-  for (size_t i = 0; i < n; i++)
+  for (i = 0; i < n; i++)
   {
     block = (block_t*) (impl->bump + (i * bsz));
     block->class_idx = class_idx;

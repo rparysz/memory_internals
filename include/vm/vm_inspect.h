@@ -13,12 +13,22 @@
 #ifndef VM_INSPECT_H
 #define VM_INSPECT_H
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C"
 {
 #endif
+
+typedef struct
+{
+  uintptr_t start;
+  uintptr_t end;
+  char permissions[5];
+  bool anonymous;
+} vm_region_t;
 
 /**
  * @brief Cumulative MINOR page faults this process has taken: a first-touch access to a
@@ -47,6 +57,24 @@ size_t vm_major_faults(void);
  * @return the number of resident pages (0 on read failure).
  */
 size_t vm_rss_resident_pages(void);
+
+/**
+ * @brief [TODO:description]
+ *
+ * @param addr [TODO:parameter]
+ * @param out [TODO:parameter]
+ * @return [TODO:return]
+ */
+bool vm_find_region(const void* addr, vm_region_t* const out);
+
+/**
+ * @brief [TODO:description]
+ *
+ * @param addr [TODO:parameter]
+ * @param len [TODO:parameter]
+ * @return [TODO:return]
+ */
+size_t vm_resident_pages_in(const void* addr, size_t len);
 
 #ifdef __cplusplus
 }
