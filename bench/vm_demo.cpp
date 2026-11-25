@@ -13,15 +13,16 @@
 #include "mem/allocator.h"
 #include "vm/vm_inspect.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
+#include <format>
+#include <optional>
 #include <print>
+#include <string>
+#include <unistd.h>
 
 namespace {
-
-constexpr std::size_t kIterations = 20000;
-constexpr std::size_t kAllocSize = 64;
-constexpr std::size_t kPageSize = 4096;
 
 /** @brief All the VM metrics at one instant. arena_* are 0 when no arena is known yet. */
 struct Snapshot
@@ -33,12 +34,34 @@ struct Snapshot
   std::size_t arena_total_pages;
 };
 
-/** @brief Capture a snapshot; pass the arena region once it is known (nullptr before create). */
-Snapshot capture(const vm_region_t* arena)
+struct Phase
 {
-  Snapshot s{vm_minor_faults(), vm_major_faults(), vm_rss_resident_pages(), 0, 0};
+  std::string label;
+  Snapshot snapshot;
+};
 
-  if (arena != nullptr)
+/** @brief C++ wrapper over the C vm_find_region (bool + out-param): return the region, or nullopt. */
+std::optional<vm_region_t> find_region(const void* addr)
+{
+  vm_region_t r;
+  if (vm_find_region(addr, &r))
+  {
+    return r;
+  }
+  return std::nullopt;
+}
+
+/** @brief Capture a snapshot; pass the arena region once it is known (nullopt before create). */
+Snapshot capture(const std::optional<vm_region_t>& arena)
+{
+  Snapshot s{.minor_faults = vm_minor_faults(),
+             .major_faults = vm_major_faults(),
+             .rss_pages = vm_rss_resident_pages(),
+             .arena_resident_pages = 0,
+             .arena_total_pages = 0};
+  const std::size_t kPageSize = sysconf(_SC_PAGESIZE);
+
+  if (arena.has_value())
   {
     const std::size_t len = arena->end - arena->start;
     s.arena_resident_pages = vm_resident_pages_in(reinterpret_cast<void*>(arena->start), len);
@@ -50,39 +73,45 @@ Snapshot capture(const vm_region_t* arena)
 
 void print_header()
 {
-  std::println("{:<10} {:>9} {:>9} {:>11} {:>14}",
-               "phase", "d-minflt", "d-majflt", "d-rss(pg)", "d-arena-res");
+  std::println("(absolute values at each phase; minor/major faults are cumulative since process start;");
+  std::println(" arena column = resident / total pages of the arena -- how much of it is backed by RAM)\n");
+  std::println("{:<13} {:>13} {:>13} {:>15} {:>20}", "phase", "minor faults", "major faults", "process RSS(pg)", "arena resident/mapped");
 }
 
-/** @brief Print the CHANGE each phase caused: after - before, for every metric. Turns the
- *         cumulative fault counters into per-phase deltas so they line up with the (snapshot)
- *         RSS/arena numbers -- all four columns then read as "what this phase did". */
-void print_delta(const char* phase, const Snapshot& before, const Snapshot& after)
+/** @brief Print a phase's VM metrics; arena shown as a single "resident / total" string so it aligns. */
+void print_row(std::string_view phase, const Snapshot& s)
 {
-  std::println("{:<10} {:>9} {:>9} {:>11} {:>14}",
-               phase,
-               after.minor_faults - before.minor_faults,
-               after.major_faults - before.major_faults,
-               after.rss_pages - before.rss_pages,
-               after.arena_resident_pages - before.arena_resident_pages);
+  std::string arena = std::format("{} / {}", s.arena_resident_pages, s.arena_total_pages);
+  std::println("{:<13} {:>13} {:>13} {:>15} {:>20}", phase, s.minor_faults, s.major_faults, s.rss_pages, arena);
+}
+
+/** @brief Field-by-field after - before (for the summary "delta" row). */
+Snapshot delta(const Snapshot& before, const Snapshot& after)
+{
+  return {.minor_faults = after.minor_faults - before.minor_faults,
+          .major_faults = after.major_faults - before.major_faults,
+          .rss_pages = after.rss_pages - before.rss_pages,
+          .arena_resident_pages = after.arena_resident_pages - before.arena_resident_pages,
+          .arena_total_pages = after.arena_total_pages - before.arena_total_pages};
 }
 
 } // namespace
 
 int main()
 {
+  constexpr std::size_t kIterations = 20000;
+  constexpr std::size_t kAllocSize = 64;
+
   // Snapshot before the allocator exists (no arena yet).
-  const Snapshot baseline = capture(nullptr);
+  const Snapshot baseline = capture(std::nullopt);
 
   // Create the allocator and locate its arena from a probe allocation (a pointer INTO it).
   mem_allocator_t* a = mem_create(MEM_BACKEND_ID_SLAB);
   void* probe = mem_alloc(a, kAllocSize);
 
-  vm_region_t arena = {};
-  const bool found = vm_find_region(probe, &arena);
-  const vm_region_t* arena_ptr = found ? &arena : nullptr;
+  const std::optional<vm_region_t> arena = find_region(probe);
 
-  const Snapshot after_create = capture(arena_ptr);
+  const Snapshot after_create = capture(arena);
 
   // Touch the arena: each first-written page faults in a zeroed frame (minor fault).
   for (std::size_t i = 0; i < kIterations; i++)
@@ -94,20 +123,29 @@ int main()
     }
   }
 
-  const Snapshot after_fill = capture(arena_ptr);
+  const Snapshot after_fill = capture(arena);
+
+  const std::array phases{
+      Phase{"baseline", baseline},                 // before the allocator exists (no arena)
+      Phase{"after create", after_create},         // arena mmap'd: mapped, barely resident
+      Phase{"after fill", after_fill},             // arena touched: pages faulted in
+      Phase{"delta", delta(baseline, after_fill)}, // summary: net change over the run
+  };
 
   print_header();
-  print_delta("create", baseline, after_create);   // mmap the arena (mapped, barely resident)
-  print_delta("fill", after_create, after_fill);    // touch it -> pages fault in
+  for (const auto& [label, snapshot] : phases)
+  {
+    print_row(label, snapshot);
+  }
 
-  if (found)
+  if (arena.has_value())
   {
     std::println("\narena VMA [{:#x}, {:#x}) {} {} {} KiB ({} pages)",
-                 arena.start,
-                 arena.end,
-                 arena.permissions,
-                 arena.anonymous ? "anon" : "file",
-                 (arena.end - arena.start) / 1024,
+                 arena->start,
+                 arena->end,
+                 arena->permissions,
+                 arena->anonymous ? "anon" : "file",
+                 (arena->end - arena->start) / 1024,
                  after_fill.arena_total_pages);
   }
 
