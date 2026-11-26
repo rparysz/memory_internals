@@ -15,6 +15,11 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+static bool is_resident(uint64_t entry)
+{
+  return (entry & (1ULL << 63));
+}
+
 size_t vm_minor_faults(void)
 {
   struct rusage ru;
@@ -115,7 +120,7 @@ size_t vm_resident_pages_in(const void* addr, size_t len)
       break;
     }
 
-    if (entry & (1ULL << 63))
+    if (is_resident(entry))
     {
       resident_cnt++;
     }
@@ -123,4 +128,33 @@ size_t vm_resident_pages_in(const void* addr, size_t len)
 
   close(fd);
   return resident_cnt;
+}
+
+size_t vm_residency_map(const void* addr, size_t len, char* out, size_t out_cap)
+{
+  const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+  uintptr_t first_vpn = (uintptr_t) addr / page_size;
+  uintptr_t last_vpn = ((uintptr_t) addr + len - 1) / page_size;
+  uintptr_t vpn;
+  uint64_t entry;
+  size_t n = 0;
+
+  int fd = open("/proc/self/pagemap", O_RDONLY);
+  if (fd < 0)
+  {
+    return 0;
+  }
+
+  for (vpn = first_vpn; vpn <= last_vpn && n < out_cap; vpn++, n++)
+  {
+    if (pread(fd, &entry, sizeof(entry), (off_t) vpn * sizeof(entry)) != (ssize_t) sizeof(entry))
+    {
+      break;
+    }
+
+    out[n] = is_resident(entry) ? '#' : '.';
+  }
+
+  close(fd);
+  return n;
 }

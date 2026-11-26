@@ -17,9 +17,11 @@
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <optional>
 #include <print>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 
 namespace {
@@ -85,6 +87,22 @@ void print_row(std::string_view phase, const Snapshot& s)
   std::println("{:<13} {:>13} {:>13} {:>15} {:>20}", phase, s.minor_faults, s.major_faults, s.rss_pages, arena);
 }
 
+void print_strip(std::string_view title, const vm_region_t& arena)
+{
+  constexpr std::size_t kLineLen = 64;
+  const std::size_t page_size = sysconf(_SC_PAGESIZE);
+  const std::size_t len = arena.end - arena.start;
+  std::string map(len / page_size, '?');
+  const std::size_t n = vm_residency_map(reinterpret_cast<void*>(arena.start), len, map.data(), map.size());
+
+  std::println("\n{} (# = resident page, . = not):", title);
+
+  for (auto i{0uz}; i < n; i += kLineLen)
+  {
+    std::println("  {:>4}: {}", i, std::string_view(map).substr(i, std::min<std::size_t>(kLineLen, n - 1)));
+  }
+}
+
 /** @brief Field-by-field after - before (for the summary "delta" row). */
 Snapshot delta(const Snapshot& before, const Snapshot& after)
 {
@@ -107,9 +125,11 @@ int main()
 
   // Create the allocator and locate its arena from a probe allocation (a pointer INTO it).
   mem_allocator_t* a = mem_create(MEM_BACKEND_ID_SLAB);
+
   void* probe = mem_alloc(a, kAllocSize);
 
   const std::optional<vm_region_t> arena = find_region(probe);
+  print_strip("after create", *arena);
 
   const Snapshot after_create = capture(arena);
 
@@ -124,6 +144,7 @@ int main()
   }
 
   const Snapshot after_fill = capture(arena);
+  print_strip("after fill", *arena);
 
   const std::array phases{
       Phase{"baseline", baseline},                 // before the allocator exists (no arena)

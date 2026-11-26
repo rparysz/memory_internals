@@ -4,10 +4,10 @@
  * Date: Mon 23 Nov 2026
  *
  * @brief Virtual-memory introspection for THIS process. Reads the kernel's own view of our
- *        address space -- getrusage() for page-fault counts now, and (later) /proc/self/{maps,
- *        smaps,pagemap} for region layout, RSS and per-page residency -- so an experiment can
- *        watch demand paging turn the allocator's mapped-but-untouched arena into resident
- *        physical pages (mapped >> RSS until the pages are first touched).
+ *        address space -- getrusage() for page-fault counts, /proc/self/statm for RSS,
+ *        /proc/self/maps for region (VMA) layout, and /proc/self/pagemap for per-page residency --
+ *        so an experiment can watch demand paging turn the allocator's mapped-but-untouched arena
+ *        into resident physical pages (mapped >> RSS until the pages are first touched).
  */
 
 #ifndef VM_INSPECT_H
@@ -22,12 +22,13 @@ extern "C"
 {
 #endif
 
+/** @brief One mapped memory region (a VMA) as reported by /proc/self/maps. */
 typedef struct
 {
-  uintptr_t start;
-  uintptr_t end;
-  char permissions[5];
-  bool anonymous;
+  uintptr_t start;     ///< region start (inclusive, page-aligned virtual address)
+  uintptr_t end;       ///< region end (exclusive)
+  char permissions[5]; ///< "rwxp" flags + NUL (e.g. "rw-p"): read/write/exec/private-vs-shared
+  bool anonymous;      ///< true if the region has no backing file (blank pathname in maps)
 } vm_region_t;
 
 /**
@@ -59,22 +60,36 @@ size_t vm_major_faults(void);
 size_t vm_rss_resident_pages(void);
 
 /**
- * @brief [TODO:description]
- *
- * @param addr [TODO:parameter]
- * @param out [TODO:parameter]
- * @return [TODO:return]
+ * @brief Find the VMA in /proc/self/maps that contains @p addr -- e.g. pass a live allocation to
+ *        learn which region (and how big) your allocator's arena is, located from the inside.
+ * @param addr a virtual address to locate (any pointer into the region).
+ * @param out  filled with the containing region's bounds, perms and anon flag when found.
+ * @return true if a containing region was found (and @p out filled); false otherwise.
  */
 bool vm_find_region(const void* addr, vm_region_t* const out);
 
 /**
- * @brief [TODO:description]
- *
- * @param addr [TODO:parameter]
- * @param len [TODO:parameter]
- * @return [TODO:return]
+ * @brief Count the pages in [@p addr, @p addr + @p len) that are RESIDENT right now, read from
+ *        /proc/self/pagemap (the present bit, bit 63, of each page's entry). Unlike statm this is
+ *        scoped to exactly this range -- over the arena it reads the arena's own residency with no
+ *        whole-process noise. O(pages in range): one pread per page.
+ * @param addr start of the range (need not be page-aligned; rounded down to its page).
+ * @param len  length of the range in bytes.
+ * @return the number of resident pages in the range (0 on read failure).
  */
 size_t vm_resident_pages_in(const void* addr, size_t len);
+
+/**
+ * @brief Write a residency map of [@p addr, @p addr + @p len): one char per page -- '#' if the page
+ *        is resident, '.' if not (the same present bit as vm_resident_pages_in, recorded per page
+ *        rather than counted). Output is NOT NUL-terminated; the caller provides and sizes @p out.
+ * @param addr    start of the range (rounded down to its page).
+ * @param len     length of the range in bytes.
+ * @param out     caller buffer that receives one char per page.
+ * @param out_cap capacity of @p out (pages beyond it are skipped).
+ * @return the number of pages written (<= out_cap).
+ */
+size_t vm_residency_map(const void* addr, size_t len, char* out, size_t out_cap);
 
 #ifdef __cplusplus
 }
