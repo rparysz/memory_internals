@@ -3,15 +3,31 @@
  * Author: Rafal Parysz
  * Date: Wed 21 Oct 2026
  *
- * @brief Segregated-size-class (slab) allocator backend -- the glibc-bin /
- *        Linux-SLUB small-object strategy.
+ * @brief Segregated-size-class (slab) allocator backend -- the Linux-SLUB small-object strategy,
+ *        with per-slab free lists and reclamation of drained slabs back to the kernel.
  *
- * Requests are bucketed into fixed SIZE CLASSES spaced 16 B apart (16, 32, ..., 512).
- * There is one free list per class. alloc rounds the request up to a class and pops
- * that class's list head -- O(1), no search, no splitting. free pushes the block back
- * onto its class list -- O(1). When a class's list is empty, a fresh SLAB (a 4 KiB chunk)
- * is carved off the arena into many blocks of that one class and threaded onto the list.
- * No splitting across classes, no coalescing: that is the whole simplicity.
+ * Requests are bucketed into fixed SIZE CLASSES spaced 16 B apart (16, 32, ..., 512). alloc rounds
+ * the request up to a class and pops a block -- O(1), no search, no splitting; free pushes it back --
+ * O(1), no coalescing. The twist vs. a plain list-per-class: free blocks are grouped BY SLAB, so a
+ * fully drained slab can be handed back to the OS.
+ *
+ * SLABS, DESCRIPTORS, PARTIAL LIST (the SLUB structure)
+ *   A SLAB is one 4 KiB chunk carved into N = SLAB_SIZE / block_size whole blocks of ONE class, each
+ *   slab owning its OWN free list (slab_desc.free_head -- SLUB's page->freelist). Slab metadata lives
+ *   OUT-OF-BAND in a descriptor array (descs[]) parallel to the arena: slab k's 4 KiB <-> descs[k],
+ *   mapped both ways by pure address arithmetic (desc_for / slab_base) -- the userspace twin of SLUB's
+ *   virt_to_page. Per class, a doubly-linked PARTIAL list threads the slabs with >= 1 free block.
+ *   A slab's home is its occupancy:
+ *     carved / has room    -> on partial[class]   (allocate from the head)
+ *     full (active==total) -> off every list       (refound on free via desc_for)
+ *     drained (active==0)  -> reclaimed            (see RECLAMATION)
+ *
+ * RECLAMATION
+ *   When free() drops a slab's last live block (active hits 0), the slab is madvise(MADV_DONTNEED)'d:
+ *   its physical frames go back to the kernel (RSS falls) while its 4 KiB virtual range stays mapped.
+ *   Its descriptor goes onto free_slabs, a single recycle pool. refill reuses a pooled slab before
+ *   growing the bump, and a recycled slab may serve a DIFFERENT class than before -- so reclamation
+ *   also fixes class stranding (memory stuck in a class with no demand).
  *
  * Memory comes from one arena (its own mmap), handed out as slabs by a bump pointer.
  * The impl lives in a separate mmap (not inside the arena).
@@ -24,8 +40,9 @@
  *                                       (next slab carved here)   (= base + SIZE)
  *
  * The bump pointer splits the arena in two: everything left of `bump` has been carved into
- * class slabs; everything right is un-committed, free to become any class on demand.
- * OOM = bump reaches arena_end with an empty class list.
+ * slabs; everything right is un-committed, free to become any class on demand. A refill takes a
+ * slab from free_slabs (recycled) if any, else bumps a fresh one. OOM = free_slabs empty AND the
+ * bump would pass arena_end.
  *
  * SIZE CLASSES (CLASS_SPACING=16, MAX payload=512 -> NUM_CLASSES=32).
  * A class is named by the PAYLOAD it serves; the carved block is header + payload:
@@ -33,12 +50,14 @@
  *   class idx:  0     1     2    ...        31
  *   payload:   16 B  32 B  48 B  ...       512 B
  *
- * One SLAB = one 4 KiB chunk sliced into N = SLAB_SIZE / block_size whole blocks of a single
- * class, all pushed onto that class's list at once. The leftover bytes that can't hold another
- * whole block (SLAB_SIZE % block_size) sit at the tail of the slab, unused -- wasted slack:
+ * One SLAB = one 4 KiB chunk sliced into N = SLAB_SIZE / block_size whole blocks of a single class,
+ * all pushed onto THAT slab's own free list. The leftover bytes that can't hold another whole block
+ * (SLAB_SIZE % block_size) sit at the slab's tail, unused -- wasted slack. The two lists nest:
  *
- *   free_lists[ci] -> [blk] -> [blk] -> [blk] -> ... -> NULL   (singly-linked, LIFO)
- *                     \________ one carved slab's worth ______/
+ *   partial[ci] -> [slab desc] -> [slab desc] -> NULL     (outer: slabs with room, doubly-linked)
+ *                      |
+ *                      v  desc->free_head
+ *                   [blk] -> [blk] -> ... -> NULL          (inner: that slab's own free blocks, LIFO)
  *
  * One block. The 16 B header holds only what free() needs; the free-list `next` link lives
  * in the FIRST WORD OF THE PAYLOAD (a free block has no user data there), so an allocated
@@ -55,17 +74,15 @@
  *                                ^ next_slot(b) = payload start; holds the mangled link
  *
  * TRADE-OFFS (vs the coalescing backends):
- *   + O(1) alloc/free, no search, and low INTERNAL fragmentation (16 B spacing
- *     rounds tightly -- much less waste than buddy's power-of-two rounding).
+ *   + O(1) alloc/free, no search, low INTERNAL fragmentation (16 B spacing rounds tightly --
+ *     much less waste than buddy's power-of-two rounding), and drained slabs return their RAM.
  *   - No large-object path: the biggest block is one class (512 B).
- *   - No cross-class reuse: memory committed to a class stays in that class, so
- *     free blocks can be stranded when demand shifts to other classes (class
- *     stranding); a fully-free slab is never reclaimed in this v1.
+ *   - A partially-used slab still pins its whole 4 KiB; only FULLY drained slabs reclaim.
  *
- * Lists are singly-linked (front push/pop only, no middle removal). The `next` link is
- * XOR-mangled (safe-linking) and stored in the free block's payload via next_slot(), so it
- * costs no header bytes. `magic` + `is_free` catch foreign/corrupt pointers and double-free
- * (a double-free here would otherwise cycle the list).
+ * Inner (per-slab) lists are singly-linked (front push/pop); the per-class partial list is
+ * doubly-linked for O(1) removal of a slab that fills up or drains. The inner `next` link is
+ * XOR-mangled (safe-linking) and stored in the free block's payload via next_slot(), so it costs
+ * no header bytes. `magic` + `is_free` catch foreign/corrupt pointers and double-free.
  */
 
 #include <stdbool.h>
@@ -102,7 +119,7 @@ _Static_assert(CLASS_SPACING % MEM_ALIGN == 0, "class spacing must keep slab blo
 
 /**
  * @brief Persistent in-place header (16 B) -- only what free() needs: `user_size` (caller's requested
- *        size, returned by free), `class_idx` (which class list free pushes to), and `magic` + `is_free`
+ *        size, returned by free), `class_idx` (the size class this block belongs to), and `magic` + `is_free`
  *        (foreign/corrupt and double-free guards). The free-list link is NOT here -- a free block keeps
  *        it in the first word of its payload (see next_slot), so an allocated block carries only this
  *        header. The link is valid only while the block is free.
@@ -116,15 +133,34 @@ typedef struct block
 } block_t;
 
 /**
+ * @brief Out-of-band slab descriptor: metadata for one 4 KiB slab, living in descs[] parallel to the
+ *        arena (never inside the slab, so madvise on the slab's pages never touches it). Found from a
+ *        block by address arithmetic (desc_for) and inverts back to the slab's address (slab_base).
+ *        Holds the slab's own free list plus its links in the class partial list / free_slabs pool.
+ */
+typedef struct slab_desc
+{
+  block_t* free_head;     ///< this slab's OWN free list (raw head; links live in block payloads)
+  struct slab_desc* prev; ///< class partial-list links (doubly-linked -> O(1) removal)
+  struct slab_desc* next;
+  uint16_t active;   ///< allocated blocks in this slab
+  uint16_t total;    ///< blocks this slab was carved into
+  uint8_t class_idx; ///< class it serves (INVALID_SIZE_CLASS when unused/reclaimed)
+} slab_desc_t;
+
+/**
  * @brief Per-allocator state (own mmap, not inside the arena): the arena base, the `bump` pointer
- *        that splits carved slabs (left) from un-committed space (right), one raw free-list head
- *        per class, and a running bytes-in-use counter for the internal-frag stat.
+ *        that splits carved slabs (left) from un-committed space (right), the per-class partial-slab
+ *        lists, the free_slabs recycle pool, the descriptor array (parallel to the arena's slabs),
+ *        and running self-accounting counters.
  */
 typedef struct
 {
   uint8_t* arena_base;
   uint8_t* bump;
-  block_t* free_lists[NUM_CLASSES];
+  slab_desc_t* partial[NUM_CLASSES];
+  slab_desc_t* free_slabs;
+  slab_desc_t descs[SLAB_ARENA_SIZE / SLAB_SIZE];
   size_t bytes_in_use;
   size_t live_allocations;
   size_t bytes_requested;
@@ -220,29 +256,130 @@ static inline uint8_t* get_arena_end(slab_impl_t* impl)
 }
 
 // ------------------------------------------------------------------------------------------------
-// Free-list operations
+// Slab <-> descriptor mapping (address arithmetic, both directions)
 // ------------------------------------------------------------------------------------------------
 
-/** @brief Push @p block onto the front of its class's list (LIFO), O(1). The list is chosen by
- *         block->class_idx, so class_idx must be set first. The head slot is raw; the link is mangled. */
-static void list_push(slab_impl_t* impl, block_t* block)
+/** @brief Slab index a block lives in: its byte offset from arena_base / SLAB_SIZE (floors to the slab). */
+static inline size_t slab_no(slab_impl_t* impl, const void* block)
 {
-  set_next(block, impl->free_lists[block->class_idx]);
-  impl->free_lists[block->class_idx] = block;
+  return ((const uint8_t*) block - impl->arena_base) / SLAB_SIZE;
 }
 
-/** @brief Pop the head of class @p class_idx's list, O(1); NULL if empty. Reveals the new head
- *         through get_next (the stored link is mangled). */
-static block_t* list_pop(slab_impl_t* impl, uint8_t class_idx)
+/** @brief The descriptor for the slab a block lives in (descs[slab_no]) -- our virt_to_page. */
+static inline slab_desc_t* desc_for(slab_impl_t* impl, const void* block)
 {
-  block_t* block = impl->free_lists[class_idx];
+  return &impl->descs[slab_no(impl, block)];
+}
 
-  if (block)
+/** @brief Inverse of desc_for: the slab's base address from its descriptor's index (desc - descs). */
+static inline uint8_t* slab_base(slab_impl_t* impl, slab_desc_t* desc)
+{
+  return impl->arena_base + (size_t) (desc - impl->descs) * SLAB_SIZE;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Per-slab free list (the inner list -- one slab's own free blocks)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push a block onto a slab's OWN free list (inner list, LIFO). Does not touch `active`. */
+static void slab_push(slab_desc_t* s, block_t* b)
+{
+  set_next(b, s->free_head);
+  s->free_head = b;
+}
+
+/** @brief Pop the head of a slab's own free list, or NULL if empty. Does not touch `active`. */
+static block_t* slab_pop(slab_desc_t* desc)
+{
+  block_t* b = desc->free_head;
+
+  if (b)
   {
-    impl->free_lists[class_idx] = get_next(block);
+    desc->free_head = get_next(b);
   }
 
-  return block;
+  return b;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Class partial list (the outer list -- slabs of a class that have free blocks)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Insert a slab at the head of its class's partial list (sets all three DLL links). */
+static void partial_push(slab_impl_t* impl, slab_desc_t* desc)
+{
+  slab_desc_t* old_head = impl->partial[desc->class_idx];
+
+  desc->prev = NULL;
+  desc->next = old_head;
+
+  if (old_head)
+  {
+    old_head->prev = desc;
+  }
+
+  impl->partial[desc->class_idx] = desc;
+}
+
+/** @brief Unlink a slab from its class's partial list; advances the head if it was first. O(1). */
+static void partial_remove(slab_impl_t* impl, slab_desc_t* desc)
+{
+  slab_desc_t* prev = desc->prev;
+  slab_desc_t* next = desc->next;
+
+  if (prev)
+  {
+    prev->next = next;
+  }
+  else
+  {
+    impl->partial[desc->class_idx] = next;
+  }
+
+  if (next)
+  {
+    next->prev = prev;
+  }
+
+  desc->prev = desc->next = NULL;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Reclaim pool (drained slabs returned to the OS, recycled across classes)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push a reclaimed slab onto the recycle pool (singly-linked via ->next). */
+static void free_slabs_push(slab_impl_t* impl, slab_desc_t* desc)
+{
+  desc->next = impl->free_slabs;
+  impl->free_slabs = desc;
+}
+
+/** @brief Pop a slab from the recycle pool for reuse (by any class), or NULL if empty. */
+static slab_desc_t* free_slabs_pop(slab_impl_t* impl)
+{
+  slab_desc_t* desc = impl->free_slabs;
+
+  if (desc)
+  {
+    impl->free_slabs = desc->next;
+  }
+
+  return desc;
+}
+
+/**
+ * @brief Return a fully-drained slab to the OS: madvise(MADV_DONTNEED) drops its frames (RSS falls)
+ *        while the virtual range stays mapped, then abandon its free list, mark it unused, and park
+ *        the descriptor on free_slabs for reuse. The caller removes it from the partial list first.
+ *        Nothing may read the slab's pages after the discard (they are zeroed on next touch).
+ */
+static void reclaim(slab_impl_t* impl, slab_desc_t* desc)
+{
+  os_discard(slab_base(impl, desc), SLAB_SIZE);
+  desc->free_head = NULL;
+  desc->class_idx = INVALID_SIZE_CLASS;
+  free_slabs_push(impl, desc);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -250,37 +387,53 @@ static block_t* list_pop(slab_impl_t* impl, uint8_t class_idx)
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief Refill an empty class by carving one fresh SLAB from the arena into same-class blocks.
+ * @brief Provide a fresh slab for @p class_idx: recycle one from free_slabs if any, else bump a new
+ *        SLAB_SIZE off the arena. Carve it into n = SLAB_SIZE / block_size whole blocks on the slab's
+ *        OWN free list, initialise its descriptor, and push it onto partial[class_idx]. The leftover
+ *        tail (SLAB_SIZE % block_size) is slack. The bump advances only on the grow path.
  *
- * Bumps a SLAB_SIZE chunk off the arena and slices it into n = SLAB_SIZE / block_size whole blocks,
- * tagging each with class_idx and pushing it onto the class's list; the SLAB_SIZE % block_size tail
- * is left as slack. This is the only place the arena's bump pointer advances -- the carved/un-carved
- * split moves right by one slab.
- *
- * @return true if a slab was carved (>= 1 block added), false if the arena is exhausted (OOM) -- in
- *         which case the class list is left untouched and the caller returns NULL.
+ * @return the ready-to-use slab descriptor (all blocks free, now on partial), or NULL on OOM
+ *         (free_slabs empty and the bump would pass arena_end).
  */
-static bool refill_class(slab_impl_t* impl, uint8_t class_idx)
+static slab_desc_t* refill_class(slab_impl_t* impl, uint8_t class_idx)
 {
+  slab_desc_t* desc = free_slabs_pop(impl);
   size_t bsz = block_size_for_class(class_idx);
   size_t i, n = SLAB_SIZE / bsz;
   uint8_t* arena_end = get_arena_end(impl);
   block_t* block;
+  uint8_t* base;
 
-  if (impl->bump + SLAB_SIZE > arena_end)
+  if (desc)
   {
-    return false;
+    base = slab_base(impl, desc);
   }
+  else
+  {
+    if (impl->bump + SLAB_SIZE > arena_end)
+    {
+      return NULL;
+    }
+
+    base = impl->bump;
+    impl->bump += SLAB_SIZE;
+    desc = desc_for(impl, base);
+  }
+
+  desc->free_head = NULL;
+  desc->active = 0;
+  desc->total = (uint16_t) n;
+  desc->class_idx = class_idx;
 
   for (i = 0; i < n; i++)
   {
-    block = (block_t*) (impl->bump + (i * bsz));
+    block = (block_t*) (base + (i * bsz));
     block->class_idx = class_idx;
-    list_push(impl, block);
+    slab_push(desc, block);
   }
 
-  impl->bump += SLAB_SIZE;
-  return true;
+  partial_push(impl, desc);
+  return desc;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -288,8 +441,8 @@ static bool refill_class(slab_impl_t* impl, uint8_t class_idx)
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief Create a slab allocator: two mmaps (impl + arena), bump at the arena base, class lists
- *        empty (slabs are carved lazily on first alloc). @p id is unused (one variant).
+ * @brief Create a slab allocator: two mmaps (impl + arena), bump at the arena base, partial lists and
+ *        free_slabs empty (slabs are carved lazily on first alloc). @p id is unused (one variant).
  * @return the opaque impl, or NULL if either mmap fails (unmaps the impl if the arena map fails).
  */
 static void* slab_create(mem_backend_id_t id)
@@ -334,13 +487,15 @@ static void slab_destroy(void* impl)
 }
 
 /**
- * @brief Allocate at least @p size bytes: pick the size class, refill it from a fresh slab if its
- *        list is empty, pop a block, and return its payload. O(1) (amortised over a slab's blocks).
+ * @brief Allocate at least @p size bytes: pick the size class, take the head slab of its partial list
+ *        (or refill if empty), pop a block, bump the slab's `active`, and drop the slab from partial if
+ *        that block filled it. O(1) (amortised over a slab's blocks).
  * @return a MEM_ALIGN-aligned payload pointer, or NULL if too big (> MAX_CLASS_SIZE) or OOM.
  */
 static void* slab_alloc(void* impl, size_t size)
 {
   slab_impl_t* slab_impl = (slab_impl_t*) impl;
+  slab_desc_t* desc;
   block_t* block;
   uint8_t class_idx;
 
@@ -357,15 +512,26 @@ static void* slab_alloc(void* impl, size_t size)
     return NULL;
   }
 
-  if (!slab_impl->free_lists[class_idx])
+  desc = slab_impl->partial[class_idx];
+
+  if (!desc)
   {
-    if (!refill_class(slab_impl, class_idx))
+    desc = refill_class(slab_impl, class_idx);
+
+    if (!desc)
     {
       return NULL;
     }
   }
 
-  block = list_pop(slab_impl, class_idx);
+  block = slab_pop(desc);
+  desc->active++;
+
+  if (desc->free_head == NULL)
+  {
+    partial_remove(impl, desc);
+  }
+
   block->user_size = size;
   block->magic = BLOCK_MAGIC(block);
   block->is_free = false;
@@ -378,20 +544,22 @@ static void* slab_alloc(void* impl, size_t size)
 }
 
 /**
- * @brief Free @p ptr: recover its block, validate, push it back onto its class list. No coalescing
- *        (slab never merges) -- the block just rejoins its class, ready for the next alloc of that size.
+ * @brief Free @p ptr: recover its block, validate, and push it back onto its OWN slab's free list
+ *        (found via desc_for -- the address trick). No coalescing. Then run the occupancy transitions:
+ *        a slab that was full rejoins partial; a slab that just drained (active==0) leaves partial and
+ *        is reclaimed (madvise'd back to the OS).
  *
  * Validates in order: magic first (foreign/corrupt pointer), then is_free (double-free -- which would
- * otherwise push the block twice and cycle the list). Captures user_size for the return, marks free,
- * pushes, and decrements bytes_in_use.
- *
- * @return the freed user_size, or 0 for NULL / foreign / double-free.
+ * otherwise push the block twice and cycle the list). Counters are updated BEFORE reclaim, while the
+ * block's memory is still valid (reclaim madvise's the page -- nothing may read the block after).
  */
 static void slab_free(void* impl, void* ptr)
 {
   slab_impl_t* slab_impl = (slab_impl_t*) impl;
+  slab_desc_t* desc;
   block_t* block;
   size_t freed;
+  bool was_full;
 
   if (!slab_impl)
   {
@@ -417,25 +585,41 @@ static void slab_free(void* impl, void* ptr)
     return;
   }
 
+  desc = desc_for(slab_impl, block);
+  was_full = desc->free_head == NULL;
+
   freed = block->user_size;
   block->is_free = true;
-  list_push(slab_impl, block);
+  slab_push(desc, block);
+  desc->active--;
 
   slab_impl->bytes_in_use -= block_size_for_class(block->class_idx);
   slab_impl->live_allocations--;
   slab_impl->bytes_requested -= freed;
+
+  if (was_full)
+  {
+    partial_push(slab_impl, desc);
+  }
+
+  if (desc->active == 0)
+  {
+    partial_remove(slab_impl, desc);
+    reclaim(slab_impl, desc);
+  }
 }
 
 /**
- * @brief Fill a stats snapshot. Free space has TWO forms, both counted: the class-committed free
- *        blocks (walk all 32 class lists) AND the un-carved arena tail (arena_end - bump), which is
- *        still flexible (can become any class). Counting only the first would make slab look ~0.99
- *        fragmented from the start. free_blocks counts only the scattered class blocks; total_free
- *        and largest_free include the un-carved tail. bytes_in_use comes from the running counter.
+ * @brief Fill a stats snapshot. Free space has THREE forms, all counted into total_free: the free
+ *        blocks on each class's partial slabs (class -> partial slab -> that slab's free_head), the
+ *        reclaimed slabs parked on free_slabs (a whole SLAB_SIZE each), and the un-carved arena tail
+ *        (arena_end - bump). free_blocks counts only the scattered carved blocks; largest_free is the
+ *        max over all three (usually the un-carved tail). bytes_in_use etc. come from the counters.
  */
 static void slab_get_stats(void* impl, backend_stats_t* out_stats)
 {
   slab_impl_t* slab_impl = (slab_impl_t*) impl;
+  slab_desc_t* desc;
   block_t* block;
   size_t payload, uncarved;
   uint8_t class_idx;
@@ -460,16 +644,29 @@ static void slab_get_stats(void* impl, backend_stats_t* out_stats)
 
   for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
   {
-    for (block = slab_impl->free_lists[class_idx]; block != NULL; block = get_next(block))
+    payload = payload_size_for_class(class_idx);
+    for (desc = slab_impl->partial[class_idx]; desc; desc = desc->next)
     {
-      payload = payload_size_for_class(class_idx);
-      out_stats->free_blocks++;
-      out_stats->total_free += payload;
-
-      if (payload > out_stats->largest_free)
+      for (block = desc->free_head; block != NULL; block = get_next(block))
       {
-        out_stats->largest_free = payload;
+        out_stats->free_blocks++;
+        out_stats->total_free += payload;
+
+        if (payload > out_stats->largest_free)
+        {
+          out_stats->largest_free = payload;
+        }
       }
+    }
+  }
+
+  for (desc = slab_impl->free_slabs; desc; desc = desc->next)
+  {
+    out_stats->total_free += SLAB_SIZE;
+
+    if (SLAB_SIZE > out_stats->largest_free)
+    {
+      out_stats->largest_free = SLAB_SIZE;
     }
   }
 

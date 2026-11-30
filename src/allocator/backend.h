@@ -128,4 +128,12 @@ static inline void os_unmap(void* p, size_t size)
   }
 }
 
+static inline void os_discard(void* p, size_t size)
+{
+  if (p)
+  {
+    madvise(p, size, MADV_DONTNEED);
+  }
+}
+
 #endif /* BACKEND_H */

@@ -17,12 +17,12 @@
 #include <cstddef>
 #include <cstring>
 #include <format>
-#include <memory>
 #include <optional>
 #include <print>
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -132,6 +132,9 @@ int main()
   print_strip("after create", *arena);
 
   const Snapshot after_create = capture(arena);
+  std::vector<void*> ptrs;
+  ptrs.reserve(kIterations + 1);
+  ptrs.push_back(probe);
 
   // Touch the arena: each first-written page faults in a zeroed frame (minor fault).
   for (std::size_t i = 0; i < kIterations; i++)
@@ -140,17 +143,27 @@ int main()
     if (p != nullptr)
     {
       std::memset(p, 0xAB, kAllocSize);
+      ptrs.push_back(p);
     }
   }
 
   const Snapshot after_fill = capture(arena);
   print_strip("after fill", *arena);
 
+  for (void* p : ptrs)
+  {
+    mem_free(a, p);
+  }
+
+  const Snapshot after_free = capture(arena);
+  print_strip("after free", *arena);
+
   const std::array phases{
       Phase{"baseline", baseline},                 // before the allocator exists (no arena)
       Phase{"after create", after_create},         // arena mmap'd: mapped, barely resident
       Phase{"after fill", after_fill},             // arena touched: pages faulted in
-      Phase{"delta", delta(baseline, after_fill)}, // summary: net change over the run
+      Phase{"after free", after_free},             // arena free'd: pages returned
+      Phase{"delta", delta(baseline, after_free)}, // summary: net change over the run
   };
 
   print_header();
