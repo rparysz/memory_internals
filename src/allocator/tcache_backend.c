@@ -32,47 +32,32 @@
  * on that boundary would cross it every operation and lock twice per iteration (thrash);
  * the gap between the thresholds is what prevents that.
  *
- * PER-THREAD CACHE OWNERSHIP. Each cache belongs to a (thread x allocator) paed-specific data, so each thread holds a distinct cache per
- * allocator instance and a dying thread's cache is reclaimed.
- *
- * - thread_cache_t{list[],count[],owner,reg_next} reached via
- *     pthread_getspecific(impl->tsd_key); os_mmap'd, not calloc'd (no libc
- *       malloc dependency / no recursion if ever LD_PRELOADed)
- *       - get_cache: lazy create on first touch, setspecific, register
- *       - cache_destructor (pthread_key destructor): on thread exit, flush the
- *         cache's blocks to central, unlink from registry, os_unmap
- *           (portable tcache_thread_shutdown)
- *           - registry of live caches on impl so destroy() reclaims caches of
- *             threads still alive; destroy deletes the key first (no late
- *               destructor double-unmap), then frees the whole list
- *               - rename thread_push/pop -> cache_push/cache_pop
- *               - get_stats walks central + all registered caches under the lock
- *
- *               Fixes found during the doc pass:
- *               - destroy: pthread_key_delete must precede the registry-free loop
- *                 (else a thread exiting mid-destroy could double-os_unmap a cache)
- *                 - get_stats: registry walk updated largest_free outside the block loop,
- *                   inflating it for empty classes; moved inside to match the central walk
- *
- *                   Docs: full file header (two-tier model, batch/lock amortisation with the
- *                   fill-to-32 / flush-above-64 hysteresis, TSD/registry teardown), section
- *                   banners, and doxy on every macro, type, and function.vr, reached
+ * PER-THREAD CACHE OWNERSHIP. Each cache belongs to a (thread x allocator) pair, reached
  * through thread-specific data:
  *
  *   impl->tsd_key  --- pthread_getspecific() --->  this thread's thread_cache_t
  *
- * The key carries a DESTRUCTOR fired on thread exit (cache_destructor), which flushes
- * the dying thread's blocks back to central and unmaps the cache -- else a thread that
- * exits would leak its cached blocks. Because this allocator is INSTANTIABLE, the reverse
- * can also happen: the allocator is destroyed while worker threads are still alive. So
- * impl keeps a REGISTRY of every live cache and destroy() frees them all. Two teardown
- * paths, and either lifetime may end first:
+ * Caches are NOT mmap'd per thread: impl holds a fixed inline pool (cache_slots[MAX_CACHES])
+ * threaded onto a free list (cache_free_head, linked via reg_next while free). get_cache pops
+ * a slot on a thread's first touch; teardown returns it. This saves a 4 KiB page + a syscall
+ * per thread for a ~550 B struct, and keeps the allocator off the allocator it may one day
+ * replace (no malloc/calloc; LD_PRELOAD would recurse). Pool exhaustion (> MAX_CACHES live
+ * caches) is treated as OOM.
  *
- *   thread exits first  -> cache_destructor: flush -> unregister -> os_unmap(cache)
- *   allocator destroyed -> destroy(): key_delete (stops late destructors) -> free registry
+ * The TSD key carries a DESTRUCTOR fired on thread exit (cache_destructor): it flushes the
+ * dying thread's blocks back to central, unlinks the cache from the registry, and returns the
+ * slot to the pool -- else a thread that exits would leak its cached blocks (portable
+ * tcache_thread_shutdown). Because this allocator is INSTANTIABLE, the reverse can also happen:
+ * the allocator is destroyed while worker threads are still alive. So impl keeps a REGISTRY of
+ * every live cache; get_stats walks it, and destroy() deletes the key FIRST (so no late thread-
+ * exit destructor touches an impl being torn down). The slots need no freeing -- they live in
+ * impl and die when it is unmapped. Two teardown paths, either lifetime may end first:
  *
- * The cache itself is os_mmap'd, never malloc'd -- an allocator must not depend on the
- * allocator it may one day replace (LD_PRELOAD would recurse).
+ *   thread exits first  -> cache_destructor: flush -> unregister -> return slot to pool
+ *   allocator destroyed -> destroy(): key_delete (stops late destructors) -> unmap impl (+ slots)
+ *
+ * reg_next does double duty: registry link while the cache is LIVE, pool free-list link while
+ * FREE (a cache is in exactly one of the two).
  *
  * Memory layout, size classes and the in-block header are identical to slab_backend.c;
  * see there for the size-class and slab-carve diagrams.
@@ -83,6 +68,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "backend.h"
 #include "log.h"
@@ -104,6 +90,8 @@
 #define INVALID_SIZE_CLASS UINT8_MAX
 /** @brief Total arena bytes handed out as slabs by the bump pointer (1 MiB). */
 #define TCACHE_ARENA_SIZE (1 << 20)
+/** @brief Max concurrent live caches (threads x this allocator). Pool is fixed; exhaustion -> OOM. */
+#define MAX_CACHES 64u
 
 /** @brief Blocks moved between a thread cache and central in one locked batch (amortises the mutex). */
 #define BATCH_SIZE 32u
@@ -143,7 +131,7 @@ typedef struct thread_cache
 {
   block_t* list[NUM_CLASSES];    ///< per-class LIFO free lists (lock-free; this thread only)
   tcache_impl_t* owner;          ///< back-pointer so the destructor can reach the central pool
-  struct thread_cache* reg_next; ///< intrusive link in owner->registry (guarded by owner->lock)
+  struct thread_cache* reg_next; ///< intrusive link, guarded by owner->lock: registry while LIVE, pool free-list while FREE
   size_t count[NUM_CLASSES];     ///< per-class depth; drives the CACHE_CAP flush decision
   int64_t live_allocations;
   int64_t bytes_requested;
@@ -159,10 +147,12 @@ struct tcache_impl
 {
   uint8_t* arena_base;                     ///< start of the slab arena (own mmap)
   uint8_t* bump;                           ///< next un-carved byte; [base, bump) is carved
+  thread_cache_t* registry;                ///< LIFO list of every live cache (guarded by lock)
+  thread_cache_t* cache_free_head;         ///< pool free list (slots linked via reg_next while free)
+  thread_cache_t cache_slots[MAX_CACHES];  ///< inline storage for all caches (no per-thread mmap)
   block_t* central_free_list[NUM_CLASSES]; ///< shared per-class free lists (mutex-guarded)
   pthread_mutex_t lock;                    ///< guards the central lists, bump, and the registry
   pthread_key_t tsd_key;                   ///< per-thread cache pointer + thread-exit destructor
-  thread_cache_t* registry;                ///< LIFO list of every live cache (guarded by lock)
   int64_t retired_live_allocations;
   int64_t retired_bytes_requested;
   int64_t retired_bytes_in_use;
@@ -444,11 +434,64 @@ static void unregister_cache(tcache_impl_t* impl, thread_cache_t* c)
   }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Cache slot pool (inline in impl: no per-thread mmap; slots recycled across threads)
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Thread every inline slot onto the pool free list (slots linked via reg_next). Called once from
+ *        create, single-threaded, so it takes no lock.
+ */
+static void cache_pool_init(tcache_impl_t* impl)
+{
+  size_t i;
+  impl->cache_free_head = NULL;
+
+  for (i = 0; i < MAX_CACHES; i++)
+  {
+    impl->cache_slots[i].reg_next = impl->cache_free_head;
+    impl->cache_free_head = &impl->cache_slots[i];
+  }
+}
+
+/**
+ * @brief Pop a free cache slot from the pool, or NULL if exhausted (MAX_CACHES caches live at once).
+ *        Self-locking: caller must NOT already hold impl->lock.
+ */
+static thread_cache_t* cache_pool_pop(tcache_impl_t* impl)
+{
+  thread_cache_t* c;
+
+  pthread_mutex_lock(&impl->lock);
+  c = impl->cache_free_head;
+
+  if (c)
+  {
+    impl->cache_free_head = c->reg_next;
+  }
+
+  pthread_mutex_unlock(&impl->lock);
+
+  return c;
+}
+
+/**
+ * @brief Return a cache slot to the pool (LIFO). Self-locking: caller must NOT already hold impl->lock.
+ *        @p c must already be out of the registry -- reg_next is reused as the pool free-list link.
+ */
+static void cache_pool_push(tcache_impl_t* impl, thread_cache_t* c)
+{
+  pthread_mutex_lock(&impl->lock);
+  c->reg_next = impl->cache_free_head;
+  impl->cache_free_head = c;
+  pthread_mutex_unlock(&impl->lock);
+}
+
 /**
  * @brief This thread's cache for THIS allocator, created lazily on first touch: look it up via the TSD key,
- *        else os_mmap one (zeroed, no libc malloc), bind it to the key, and register it. The hot-path entry
- *        for alloc/free.
- * @return the cache, or NULL on mmap/TSD failure (caller treats as OOM).
+ *        else pop a slot from impl's inline cache pool, zero it (slots are recycled, not fresh mmap), bind
+ *        it to the key, and register it. The hot-path entry for alloc/free.
+ * @return the cache, or NULL on pool exhaustion (> MAX_CACHES live) or TSD failure (caller treats as OOM).
  */
 static thread_cache_t* get_cache(tcache_impl_t* impl)
 {
@@ -459,18 +502,19 @@ static thread_cache_t* get_cache(tcache_impl_t* impl)
     return c;
   }
 
-  c = os_mmap(sizeof(thread_cache_t));
+  c = cache_pool_pop(impl);
 
   if (!c)
   {
     return NULL;
   }
 
+  memset(c, 0, sizeof(*c));
   c->owner = impl;
 
   if (pthread_setspecific(impl->tsd_key, c) != 0)
   {
-    os_unmap(c, sizeof(thread_cache_t));
+    cache_pool_push(impl, c);
     return NULL;
   }
 
@@ -499,8 +543,9 @@ static void flush_all_to_central(thread_cache_t* c)
 
 /**
  * @brief pthread TSD destructor: runs on THREAD EXIT with this thread's cache. Hands its blocks back to
- *        central, unlinks it from the registry, and unmaps it -- so a dying thread leaks nothing. This is
- *        glibc's tcache_thread_shutdown, made portable. Flush + unregister under the lock; unmap outside it.
+ *        central, unlinks it from the registry, and returns its slot to the pool -- so a dying thread leaks
+ *        nothing. glibc's tcache_thread_shutdown, made portable. Flush + unregister under the lock; the pool
+ *        push is self-locking, so it runs after the unlock (no nested lock).
  */
 static void cache_destructor(void* arg)
 {
@@ -517,7 +562,7 @@ static void cache_destructor(void* arg)
   unregister_cache(impl, c);
   pthread_mutex_unlock(&impl->lock);
 
-  os_unmap(c, sizeof(thread_cache_t));
+  cache_pool_push(impl, c);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -526,7 +571,8 @@ static void cache_destructor(void* arg)
 
 /**
  * @brief Create a tcache allocator: own mmap for impl + a TCACHE_ARENA_SIZE arena, bump at the base,
- *        mutex and TSD key (with the thread-exit destructor) initialised. @p id unused (one variant).
+ *        mutex and TSD key (with the thread-exit destructor) initialised, and the inline cache pool
+ *        threaded onto its free list. @p id unused (one variant).
  * @return the opaque impl, or NULL if any mmap/init step fails (unwinds everything already set up).
  */
 static void* tcache_create(mem_backend_id_t id)
@@ -568,18 +614,18 @@ static void* tcache_create(mem_backend_id_t id)
     return NULL;
   }
 
+  cache_pool_init(impl);
   return impl;
 }
 
 /**
  * @brief Destroy the allocator. Caller contract: no concurrent alloc/free. Delete the TSD key first (so no
- *        late thread-exit destructor fires on a cache being freed), free every registered cache, then the
- *        mutex, arena and impl. NULL is a no-op.
+ *        late thread-exit destructor touches an impl being torn down), then the mutex, arena and impl. The
+ *        caches need no freeing -- they are slots inside impl, released when impl is unmapped. NULL is a no-op.
  */
 static void tcache_destroy(void* impl)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
-  thread_cache_t *cache, *next;
 
   if (!tcache_impl)
   {
@@ -589,14 +635,6 @@ static void tcache_destroy(void* impl)
 
   // Delete the key FIRST so no late thread-exit destructor fires on a cache we free below.
   pthread_key_delete(tcache_impl->tsd_key);
-
-  for (cache = tcache_impl->registry; cache;)
-  {
-    next = cache->reg_next;
-    os_unmap(cache, sizeof(thread_cache_t));
-    cache = next;
-  }
-
   pthread_mutex_destroy(&tcache_impl->lock);
   os_unmap(tcache_impl->arena_base, TCACHE_ARENA_SIZE);
   os_unmap(tcache_impl, sizeof(tcache_impl_t));
