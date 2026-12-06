@@ -10,13 +10,13 @@
  * classes, O(1) pop/push, lazy slab carve, no splitting/coalescing), but with a
  * two-tier structure that keeps the common path OFF the lock:
  *
- *   TIER 1  per-thread cache (thread_cache_t, no lock)     <- alloc/free hit here
- *   TIER 2  central pool (central_free_list[], one mutex)  <- touched only on a miss
- *   TIER 3  arena (bump pointer, carved into slabs)        <- touched only on refill
+ *   TIER 1  per-thread cache (thread_cache_t, no lock)   <- alloc/free hit here
+ *   TIER 2  central pool (SLUB slabs, one mutex)         <- touched only on a miss
+ *   TIER 3  arena (bump pointer, carved into slabs)      <- touched only on refill
  *
  *   thread A - cache -+                        +- cache - thread B
  *                     |   (miss: lock once)    |
- *                     +--> central_free_list <-+          (shared, mutex-guarded)
+ *                     +-->   central pool    <-+          (shared, mutex-guarded)
  *                                 |
  *                                 v  (empty: carve a slab)
  *                          arena  [slab][slab][ un-carved ]
@@ -31,6 +31,19 @@
  * If instead both events triggered at a single count, a workload doing alloc/free right
  * on that boundary would cross it every operation and lock twice per iteration (thrash);
  * the gap between the thresholds is what prevents that.
+ *
+ * CENTRAL POOL = SLUB. Tier 2 is the slab_backend.c design verbatim: out-of-band slab descriptors,
+ * a per-slab free list, a per-class partial list (slabs that still have a free block), and a
+ * class-agnostic free_slabs recycle pool. central_pop/central_push ARE the slab alloc/free cores and
+ * track each slab's `active` -- how many of its blocks are currently checked out to some thread cache.
+ * A block crosses the cache<->central boundary ONLY through the two batch movers, so all `active`
+ * accounting lives in those two cores and the movers stay trivial.
+ *
+ * RECLAMATION. When a flush returns a slab's last checked-out block (active hits 0), the slab's pages
+ * are handed back to the OS with madvise(MADV_DONTNEED) and its descriptor is parked on free_slabs for
+ * any class to recarve -- so the arena's RSS can fall, not just its free-block count. The pin: a block
+ * parked in a LIVE thread cache keeps its slab's active > 0, so reclaim is driven by flushes and by
+ * thread exit (the destructor flushes the whole cache home), not by free() alone.
  *
  * PER-THREAD CACHE OWNERSHIP. Each cache belongs to a (thread x allocator) pair, reached
  * through thread-specific data:
@@ -59,8 +72,9 @@
  * reg_next does double duty: registry link while the cache is LIVE, pool free-list link while
  * FREE (a cache is in exactly one of the two).
  *
- * Memory layout, size classes and the in-block header are identical to slab_backend.c;
- * see there for the size-class and slab-carve diagrams.
+ * Memory layout, size classes, the in-block header AND the central-pool slab design (descriptors,
+ * partial list, reclamation) are identical to slab_backend.c; see there for the size-class and
+ * slab-carve diagrams.
  */
 
 #include <pthread.h>
@@ -163,9 +177,9 @@ struct tcache_impl
 {
   uint8_t* arena_base; ///< start of the slab arena (own mmap)
   uint8_t* bump;       ///< next un-carved byte; [base, bump) is carved
-  slab_desc_t* partial[NUM_CLASSES];
-  slab_desc_t* free_slabs;
-  slab_desc_t descs[TCACHE_ARENA_SIZE / SLAB_SIZE];
+  slab_desc_t* partial[NUM_CLASSES];               ///< per-class list of slabs with >=1 free block
+  slab_desc_t* free_slabs;                         ///< drained slabs (madvise'd), any class may recarve
+  slab_desc_t descs[TCACHE_ARENA_SIZE / SLAB_SIZE]; ///< out-of-band descriptor per slab, indexed by slab_no
   thread_cache_t* registry;               ///< LIFO list of every live cache (guarded by lock)
   thread_cache_t* cache_free_head;        ///< pool free list (slots linked via reg_next while free)
   thread_cache_t cache_slots[MAX_CACHES]; ///< inline storage for all caches (no per-thread mmap)
