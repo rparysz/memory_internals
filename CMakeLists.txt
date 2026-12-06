@@ -66,9 +66,12 @@ target_link_libraries(test_allocator PRIVATE
 add_executable(fragmentation bench/fragmentation.cpp)
 add_executable(alloc_bench bench/alloc_bench.cpp)
 add_executable(vm_demo bench/vm_demo.cpp)
+add_executable(tcache_vm_demo bench/tcache_vm_demo.cpp)
+
 target_link_libraries(fragmentation PRIVATE mem_alloc)
 target_link_libraries(alloc_bench PRIVATE benchmark::benchmark mem_alloc)
 target_link_libraries(vm_demo PRIVATE mem_alloc vm_inspect)
+target_link_libraries(tcache_vm_demo PRIVATE mem_alloc vm_inspect)
 
 gtest_discover_tests(test_allocator)
 

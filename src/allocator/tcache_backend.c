@@ -123,6 +123,22 @@ typedef struct block
 typedef struct tcache_impl tcache_impl_t;
 
 /**
+ * @brief Out-of-band slab descriptor: metadata for one 4 KiB slab, living in descs[] parallel to the
+ *        arena (never inside the slab, so madvise on the slab's pages never touches it). Found from a
+ *        block by address arithmetic (desc_for) and inverts back to the slab's address (slab_base).
+ *        Holds the slab's own free list plus its links in the class partial list / free_slabs pool.
+ */
+typedef struct slab_desc
+{
+  block_t* free_head;     ///< this slab's OWN free list (raw head; links live in block payloads)
+  struct slab_desc* prev; ///< class partial-list links (doubly-linked -> O(1) removal)
+  struct slab_desc* next;
+  uint16_t active;   ///< allocated blocks in this slab
+  uint16_t total;    ///< blocks this slab was carved into
+  uint8_t class_idx; ///< class it serves (INVALID_SIZE_CLASS when unused/reclaimed)
+} slab_desc_t;
+
+/**
  * @brief One thread's private caches FOR ONE allocator (a thread x allocator pair). Reached via
  *        pthread_getspecific(impl->tsd_key); freed by the key destructor (thread exits first) or
  *        by destroy() walking the registry (allocator dies first).
@@ -145,14 +161,16 @@ typedef struct thread_cache
  */
 struct tcache_impl
 {
-  uint8_t* arena_base;                     ///< start of the slab arena (own mmap)
-  uint8_t* bump;                           ///< next un-carved byte; [base, bump) is carved
-  thread_cache_t* registry;                ///< LIFO list of every live cache (guarded by lock)
-  thread_cache_t* cache_free_head;         ///< pool free list (slots linked via reg_next while free)
-  thread_cache_t cache_slots[MAX_CACHES];  ///< inline storage for all caches (no per-thread mmap)
-  block_t* central_free_list[NUM_CLASSES]; ///< shared per-class free lists (mutex-guarded)
-  pthread_mutex_t lock;                    ///< guards the central lists, bump, and the registry
-  pthread_key_t tsd_key;                   ///< per-thread cache pointer + thread-exit destructor
+  uint8_t* arena_base; ///< start of the slab arena (own mmap)
+  uint8_t* bump;       ///< next un-carved byte; [base, bump) is carved
+  slab_desc_t* partial[NUM_CLASSES];
+  slab_desc_t* free_slabs;
+  slab_desc_t descs[TCACHE_ARENA_SIZE / SLAB_SIZE];
+  thread_cache_t* registry;               ///< LIFO list of every live cache (guarded by lock)
+  thread_cache_t* cache_free_head;        ///< pool free list (slots linked via reg_next while free)
+  thread_cache_t cache_slots[MAX_CACHES]; ///< inline storage for all caches (no per-thread mmap)
+  pthread_mutex_t lock;                   ///< guards the central lists, bump, and the registry
+  pthread_key_t tsd_key;                  ///< per-thread cache pointer + thread-exit destructor
   int64_t retired_live_allocations;
   int64_t retired_bytes_requested;
   int64_t retired_bytes_in_use;
@@ -203,6 +221,132 @@ static void set_next(block_t* b, block_t* next)
 }
 
 // ------------------------------------------------------------------------------------------------
+// Slab <-> descriptor mapping (address arithmetic, both directions)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Slab index a block lives in: its byte offset from arena_base / SLAB_SIZE (floors to the slab). */
+static inline size_t slab_no(tcache_impl_t* impl, const void* block)
+{
+  return ((const uint8_t*) block - impl->arena_base) / SLAB_SIZE;
+}
+
+/** @brief The descriptor for the slab a block lives in (descs[slab_no]) -- our virt_to_page. */
+static inline slab_desc_t* desc_for(tcache_impl_t* impl, const void* block)
+{
+  return &impl->descs[slab_no(impl, block)];
+}
+
+/** @brief Inverse of desc_for: the slab's base address from its descriptor's index (desc - descs). */
+static inline uint8_t* slab_base(tcache_impl_t* impl, slab_desc_t* desc)
+{
+  return impl->arena_base + (size_t) (desc - impl->descs) * SLAB_SIZE;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Per-slab free list (the inner list -- one slab's own free blocks)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push a block onto a slab's OWN free list (inner list, LIFO). Does not touch `active`. */
+static void slab_push(slab_desc_t* s, block_t* b)
+{
+  set_next(b, s->free_head);
+  s->free_head = b;
+}
+
+/** @brief Pop the head of a slab's own free list, or NULL if empty. Does not touch `active`. */
+static block_t* slab_pop(slab_desc_t* desc)
+{
+  block_t* b = desc->free_head;
+
+  if (b)
+  {
+    desc->free_head = get_next(b);
+  }
+
+  return b;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Class partial list (the outer list -- slabs of a class that have free blocks)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Insert a slab at the head of its class's partial list (sets all three DLL links). */
+static void partial_push(tcache_impl_t* impl, slab_desc_t* desc)
+{
+  slab_desc_t* old_head = impl->partial[desc->class_idx];
+
+  desc->prev = NULL;
+  desc->next = old_head;
+
+  if (old_head)
+  {
+    old_head->prev = desc;
+  }
+
+  impl->partial[desc->class_idx] = desc;
+}
+
+/** @brief Unlink a slab from its class's partial list; advances the head if it was first. O(1). */
+static void partial_remove(tcache_impl_t* impl, slab_desc_t* desc)
+{
+  slab_desc_t* prev = desc->prev;
+  slab_desc_t* next = desc->next;
+
+  if (prev)
+  {
+    prev->next = next;
+  }
+  else
+  {
+    impl->partial[desc->class_idx] = next;
+  }
+
+  if (next)
+  {
+    next->prev = prev;
+  }
+
+  desc->prev = desc->next = NULL;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Reclaim pool (drained slabs returned to the OS, recycled across classes)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Push a reclaimed slab onto the recycle pool (singly-linked via ->next). */
+static void free_slabs_push(tcache_impl_t* impl, slab_desc_t* desc)
+{
+  desc->next = impl->free_slabs;
+  impl->free_slabs = desc;
+}
+
+/** @brief Pop a slab from the recycle pool for reuse (by any class), or NULL if empty. */
+static slab_desc_t* free_slabs_pop(tcache_impl_t* impl)
+{
+  slab_desc_t* desc = impl->free_slabs;
+
+  if (desc)
+  {
+    impl->free_slabs = desc->next;
+  }
+
+  return desc;
+}
+
+/**
+ * @brief Return a fully-drained slab to the OS: madvise(MADV_DONTNEED) drops its frames (RSS falls)
+ *        while the virtual range stays mapped, then abandon its free list, mark it unused, and park
+ *        the descriptor on free_slabs for reuse. The caller removes it from the partial list first.
+ *        Nothing may read the slab's pages after the discard (they are zeroed on next touch).
+ */
+static void reclaim(tcache_impl_t* impl, slab_desc_t* desc)
+{
+  os_discard(slab_base(impl, desc), SLAB_SIZE);
+  desc->free_head = NULL;
+  desc->class_idx = INVALID_SIZE_CLASS;
+  free_slabs_push(impl, desc);
+}
+// ------------------------------------------------------------------------------------------------
 // Size classes & geometry (the class <-> size <-> block math)
 // ------------------------------------------------------------------------------------------------
 
@@ -247,31 +391,6 @@ static inline uint8_t* get_arena_end(tcache_impl_t* impl)
 }
 
 // ------------------------------------------------------------------------------------------------
-// Central pool (shared across threads, mutex-guarded)
-// ------------------------------------------------------------------------------------------------
-
-/** @brief Push @p b onto the central free list for its class. LIFO, O(1). Caller holds impl->lock. */
-static void central_push(tcache_impl_t* impl, uint8_t class_idx, block_t* b)
-{
-  set_next(b, impl->central_free_list[class_idx]);
-  impl->central_free_list[class_idx] = b;
-}
-
-/** @brief Pop one block off the central free list for @p class_idx, or NULL if empty. Caller holds impl->lock. */
-static block_t* central_pop(tcache_impl_t* impl, uint8_t class_idx)
-{
-  block_t* b = impl->central_free_list[class_idx];
-
-  if (!b)
-  {
-    return NULL;
-  }
-
-  impl->central_free_list[class_idx] = get_next(b);
-  return b;
-}
-
-// ------------------------------------------------------------------------------------------------
 // Thread cache (per-thread, lock-free)
 // ------------------------------------------------------------------------------------------------
 
@@ -299,49 +418,114 @@ static block_t* cache_pop(thread_cache_t* c, uint8_t class_idx)
 }
 
 // ------------------------------------------------------------------------------------------------
-// Slab carve & batch transfer (cache <-> central, one lock per batch)
+// Slab carve (arena or recycled slab -> blocks on a per-slab free list)
 // ------------------------------------------------------------------------------------------------
 
 /**
- * @brief Carve one fresh slab for @p class_idx off the bump pointer: slice min(remaining, SLAB_SIZE) into
- *        whole blocks, push all but one onto the central list, and return the last to the caller. Stamps
- *        each block's magic/class/is_free. Caller holds impl->lock.
- * @return a block for the caller, or NULL if not even one block fits (arena exhausted).
+ * @brief Claim one SLAB_SIZE slab for @p class_idx -- recycled from free_slabs if any, else carved off the
+ *        bump pointer -- slice it into whole blocks onto the slab's own free list, and push the slab onto the
+ *        class partial list. Stamps each block's magic/class/is_free. Caller holds impl->lock.
+ * @return the slab's descriptor, or NULL if the arena is exhausted (no recycled slab and bump would overflow).
  */
-static block_t* refill_class(tcache_impl_t* impl, uint8_t class_idx)
+static slab_desc_t* refill_class(tcache_impl_t* impl, uint8_t class_idx)
 {
-  block_t *b, *first;
+  slab_desc_t* desc = free_slabs_pop(impl);
   uint8_t *base, *arena_end = get_arena_end(impl);
   size_t block_size = block_size_for_class(class_idx);
-  size_t remaining = (size_t) (arena_end - impl->bump);
-  size_t chunk, block_cnt, i;
+  size_t i, n = SLAB_SIZE / block_size;
+  block_t* block;
 
-  if (remaining < block_size)
+  if (desc)
   {
-    return NULL;
+    base = slab_base(impl, desc);
+  }
+  else
+  {
+    if (impl->bump + SLAB_SIZE > arena_end)
+    {
+      return NULL;
+    }
+
+    base = impl->bump;
+    impl->bump += SLAB_SIZE;
+    desc = desc_for(impl, base);
   }
 
-  chunk = remaining < SLAB_SIZE ? remaining : SLAB_SIZE;
-  block_cnt = chunk / block_size;
-  base = impl->bump;
-  impl->bump += block_cnt * block_size;
+  desc->free_head = NULL;
+  desc->active = 0;
+  desc->total = (uint16_t) n;
+  desc->class_idx = class_idx;
 
-  for (i = 1; i < block_cnt; i++)
+  for (i = 0; i < n; i++)
   {
-    b = (block_t*) (base + (i * block_size));
-    b->magic = BLOCK_MAGIC(b);
-    b->class_idx = class_idx;
-    b->is_free = true;
-    central_push(impl, class_idx, b);
+    block = (block_t*) (base + (i * block_size));
+    block->magic = BLOCK_MAGIC(block);
+    block->class_idx = class_idx;
+    block->is_free = true;
+    slab_push(desc, block);
   }
 
-  first = (block_t*) base;
-  first->magic = BLOCK_MAGIC(first);
-  first->class_idx = class_idx;
-  first->is_free = true;
-
-  return first;
+  partial_push(impl, desc);
+  return desc;
 }
+
+// ------------------------------------------------------------------------------------------------
+// Central pool (shared across threads, mutex-guarded)
+// ------------------------------------------------------------------------------------------------
+
+/** @brief Return @p b to the central pool: push onto its slab's free list, re-list the slab if it was full,
+ *         reclaim it if it just drained. Caller holds impl->lock. */
+static void central_push(tcache_impl_t* impl, block_t* b)
+{
+  slab_desc_t* desc = desc_for(impl, b);
+  bool was_full = (desc->free_head == NULL);
+
+  slab_push(desc, b);
+  desc->active--;
+
+  if (was_full)
+  {
+    partial_push(impl, desc);
+  }
+
+  if (desc->active == 0)
+  {
+    partial_remove(impl, desc);
+    reclaim(impl, desc);
+  }
+}
+
+/** @brief Take one block from the central pool for @p class_idx (carving a slab if none is partial),
+ *         or NULL if the arena is exhausted. Caller holds impl->lock. */
+static block_t* central_pop(tcache_impl_t* impl, uint8_t class_idx)
+{
+  slab_desc_t* desc = impl->partial[class_idx];
+  block_t* b;
+
+  if (!desc)
+  {
+    desc = refill_class(impl, class_idx);
+
+    if (!desc)
+    {
+      return NULL;
+    }
+  }
+
+  b = slab_pop(desc);
+  desc->active++;
+
+  if (!desc->free_head)
+  {
+    partial_remove(impl, desc);
+  }
+
+  return b;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Batch transfer (cache <-> central, one lock per batch)
+// ------------------------------------------------------------------------------------------------
 
 /**
  * @brief Move up to BATCH_SIZE blocks central -> @p cache for @p class_idx under ONE lock (carving a fresh
@@ -361,12 +545,7 @@ static size_t refill_from_central(tcache_impl_t* impl, thread_cache_t* cache, ui
 
     if (!block)
     {
-      block = refill_class(impl, class_idx);
-
-      if (!block)
-      {
-        break;
-      }
+      break;
     }
 
     cache_push(cache, class_idx, block);
@@ -395,7 +574,7 @@ static void flush_to_central(tcache_impl_t* impl, thread_cache_t* cache, uint8_t
       break;
     }
 
-    central_push(impl, class_idx, b);
+    central_push(impl, b);
   }
 
   pthread_mutex_unlock(&impl->lock);
@@ -536,7 +715,7 @@ static void flush_all_to_central(thread_cache_t* c)
   {
     while ((b = cache_pop(c, class_idx)) != NULL)
     {
-      central_push(impl, class_idx, b);
+      central_push(impl, b);
     }
   }
 }
@@ -743,7 +922,7 @@ static void tcache_free(void* impl, void* ptr)
     // Extreme OOM: can't even mmap a cache.
     // Return the block straight to central under the lock.
     pthread_mutex_lock(&tcache_impl->lock);
-    central_push(tcache_impl, class_idx, block);
+    central_push(tcache_impl, block);
     pthread_mutex_unlock(&tcache_impl->lock);
     return;
   }
@@ -761,8 +940,9 @@ static void tcache_free(void* impl, void* ptr)
 }
 
 /**
- * @brief Fill a stats snapshot. Free space has three forms, all counted: the central free lists, every
- *        registered thread cache's parked blocks (both walked under the lock), and the un-carved arena tail.
+ * @brief Fill a stats snapshot. Free space has four forms, all counted: free blocks on the central pool's
+ *        partial slabs, blocks parked in registered thread caches (both walked under the lock), drained slabs
+ *        on free_slabs (SLAB_SIZE each, pages already returned via madvise), and the un-carved arena tail.
  *        bytes_in_use is the running counter (block bytes = header + payload).
  * @note Single-thread-exact; under concurrency the per-cache walk is best-effort (other threads mutate their
  *       own lists without the central lock), so counts may be slightly off -- acceptable for a stats call.
@@ -770,6 +950,7 @@ static void tcache_free(void* impl, void* ptr)
 static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
 {
   tcache_impl_t* tcache_impl = (tcache_impl_t*) impl;
+  slab_desc_t* desc;
   thread_cache_t* cache;
   block_t* block;
   size_t payload_size, uncarved_size;
@@ -793,19 +974,21 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
 
   pthread_mutex_lock(&tcache_impl->lock);
 
-  // Get stats from the central free list
   for (class_idx = 0; class_idx < NUM_CLASSES; class_idx++)
   {
     payload_size = payload_size_for_class(class_idx);
 
-    for (block = tcache_impl->central_free_list[class_idx]; block; block = get_next(block))
+    for (desc = tcache_impl->partial[class_idx]; desc; desc = desc->next)
     {
-      out_stats->free_blocks++;
-      out_stats->total_free += payload_size;
-
-      if (payload_size > out_stats->largest_free)
+      for (block = desc->free_head; block; block = get_next(block))
       {
-        out_stats->largest_free = payload_size;
+        out_stats->free_blocks++;
+        out_stats->total_free += payload_size;
+
+        if (payload_size > out_stats->largest_free)
+        {
+          out_stats->largest_free = payload_size;
+        }
       }
     }
   }
@@ -835,6 +1018,16 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
           out_stats->largest_free = payload_size;
         }
       }
+    }
+  }
+
+  for (desc = tcache_impl->free_slabs; desc; desc = desc->next)
+  {
+    out_stats->total_free += SLAB_SIZE;
+
+    if (SLAB_SIZE > out_stats->largest_free)
+    {
+      out_stats->largest_free = SLAB_SIZE;
     }
   }
 
