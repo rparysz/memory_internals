@@ -158,3 +158,63 @@ size_t vm_residency_map(const void* addr, size_t len, char* out, size_t out_cap)
   close(fd);
   return n;
 }
+
+bool vm_smaps_for(const void* addr, vm_smaps_t* const out)
+{
+  uintptr_t target = (uintptr_t) addr;
+  unsigned long start, end;
+  char line[512];
+  bool in_target = false, found = false;
+  size_t val;
+
+  FILE* f = fopen("/proc/self/smaps", "r");
+  if (!f)
+  {
+    return false;
+  }
+
+  memset(out, 0, sizeof(*out));
+
+  while (fgets(line, sizeof(line), f))
+  {
+    if (sscanf(line, "%lx-%lx", &start, &end) == 2)
+    {
+      if (in_target)
+      {
+        break;
+      }
+
+      in_target = (target >= start && target < end);
+      if (in_target)
+      {
+        found = true;
+      }
+      continue;
+    }
+
+    if (!in_target)
+    {
+      continue;
+    }
+
+    if (sscanf(line, "Size: %zu kB", &val) == 1)
+    {
+      out->size_kb = val;
+    }
+    else if (sscanf(line, "Rss: %zu kB", &val) == 1)
+    {
+      out->rss_kb = val;
+    }
+    else if (sscanf(line, "AnonHugePages: %zu kB", &val) == 1)
+    {
+      out->anon_huge_kb = val;
+    }
+    else if (sscanf(line, "KernelPageSize: %zu kB", &val) == 1)
+    {
+      out->kernel_page_kb = val;
+    }
+  }
+
+  fclose(f);
+  return found;
+}

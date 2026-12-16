@@ -31,6 +31,15 @@ typedef struct
   bool anonymous;      ///< true if the region has no backing file (blank pathname in maps)
 } vm_region_t;
 
+/** @brief Per-VMA page-size facts from /proc/self/smapcs (all sizes in KiB). */
+typedef struct
+{
+  size_t size_kb;        ///< Virtual size of the VMA
+  size_t rss_kb;         ///< Resident bytes of it
+  size_t anon_huge_kb;   ///< THP backed bytes (>0 => transparent huge pages)
+  size_t kernel_page_kb; ///< 4 for 4 KiB pages, 2048 for explicit hugetlb 2 MiB
+} vm_smaps_t;
+
 /**
  * @brief Cumulative MINOR page faults this process has taken: a first-touch access to a
  *        mapped-but-not-resident page that the kernel services WITHOUT disk I/O -- e.g.
@@ -90,6 +99,17 @@ size_t vm_resident_pages_in(const void* addr, size_t len);
  * @return the number of pages written (<= out_cap).
  */
 size_t vm_residency_map(const void* addr, size_t len, char* out, size_t out_cap);
+
+/**
+ * @brief Read the smaps fields of the VMA containt @p addr: its size, resident bytes and the
+ *        two page-size tells - anonimous huge pages (THP collapsed this range) and kernel
+ *        page size (2048 => the mapping is explicit hugetlb 2 MiB). Call after touching the
+ *        region, since THP collapse and residency only happen on fault.
+ * @param addr a virtual address inside the region
+ * @param out filled with the region's smaps field when found
+ * @return true if a containing VM A was found (and @p out filled) or false otherwise.
+ */
+bool vm_smaps_for(const void* addr, vm_smaps_t* const out);
 
 #ifdef __cplusplus
 }
