@@ -110,8 +110,13 @@
 #define INVALID_SIZE_CLASS UINT8_MAX
 /** @brief Total arena bytes handed out as slabs by the bump pointer (1 MiB). */
 #define SLAB_ARENA_SIZE (1 << 20)
+/** @brief Arena size for the SLAB_HUGE variant: 4 MiB, a multiple of HUGE_PAGE_SIZE so a 2 MiB transparent
+ *         huge-page (THP) arena can fully collapse. A 1 MiB arena is below the huge-page size and can never
+ *         go huge, so the huge variant uses a larger arena; descs[] is sized for this (the larger) case. */
+#define SLAB_HUGE_ARENA_SIZE (4u * 1024 * 1024)
 
 _Static_assert(CLASS_SPACING % MEM_ALIGN == 0, "class spacing must keep slab blocks aligned");
+_Static_assert(SLAB_HUGE_ARENA_SIZE % HUGE_PAGE_SIZE == 0, "huge arena must be a multiple of the huge page size");
 
 // ------------------------------------------------------------------------------------------------
 // Types
@@ -158,9 +163,10 @@ typedef struct
 {
   uint8_t* arena_base;
   uint8_t* bump;
+  size_t arena_size; ///< this instance's arena bytes: SLAB_ARENA_SIZE, or SLAB_HUGE_ARENA_SIZE for the huge variant
   slab_desc_t* partial[NUM_CLASSES];
   slab_desc_t* free_slabs;
-  slab_desc_t descs[SLAB_ARENA_SIZE / SLAB_SIZE];
+  slab_desc_t descs[SLAB_HUGE_ARENA_SIZE / SLAB_SIZE]; ///< sized for the largest arena (huge); the normal variant uses a prefix
   size_t bytes_in_use;
   size_t live_allocations;
   size_t bytes_requested;
@@ -249,10 +255,10 @@ static void* payload_of(block_t* b)
   return (uint8_t*) b + BLOCK_HEADER_SIZE;
 }
 
-/** @brief One-past-the-end of the arena (derived: arena_base + SLAB_ARENA_SIZE). */
+/** @brief One-past-the-end of the arena (derived: arena_base + arena_size). */
 static inline uint8_t* get_arena_end(slab_impl_t* impl)
 {
-  return impl->arena_base + SLAB_ARENA_SIZE;
+  return impl->arena_base + impl->arena_size;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -442,12 +448,15 @@ static slab_desc_t* refill_class(slab_impl_t* impl, uint8_t class_idx)
 
 /**
  * @brief Create a slab allocator: two mmaps (impl + arena), bump at the arena base, partial lists and
- *        free_slabs empty (slabs are carved lazily on first alloc). @p id is unused (one variant).
+ *        free_slabs empty (slabs are carved lazily on first alloc). @p id selects the arena backing:
+ *        MEM_BACKEND_ID_SLAB_HUGE maps a larger arena with 2 MiB transparent huge pages (os_mmap_huge);
+ *        MEM_BACKEND_ID_SLAB uses ordinary 4 KiB pages. Everything downstream is identical.
  * @return the opaque impl, or NULL if either mmap fails (unmaps the impl if the arena map fails).
  */
 static void* slab_create(mem_backend_id_t id)
 {
-  (void) id;
+  const bool huge = (id == MEM_BACKEND_ID_SLAB_HUGE);
+  const size_t arena_size = huge ? SLAB_HUGE_ARENA_SIZE : SLAB_ARENA_SIZE;
 
   slab_impl_t* impl = os_mmap(sizeof(slab_impl_t));
 
@@ -457,7 +466,7 @@ static void* slab_create(mem_backend_id_t id)
     return NULL;
   }
 
-  impl->arena_base = os_mmap(SLAB_ARENA_SIZE);
+  impl->arena_base = huge ? os_mmap_huge(arena_size) : os_mmap(arena_size);
 
   if (!impl->arena_base)
   {
@@ -466,6 +475,7 @@ static void* slab_create(mem_backend_id_t id)
     return NULL;
   }
 
+  impl->arena_size = arena_size;
   impl->bump = impl->arena_base;
 
   return impl;
@@ -482,7 +492,7 @@ static void slab_destroy(void* impl)
     return;
   }
 
-  os_unmap(slab_impl->arena_base, SLAB_ARENA_SIZE);
+  os_unmap(slab_impl->arena_base, slab_impl->arena_size);
   os_unmap(slab_impl, sizeof(slab_impl_t));
 }
 
@@ -637,7 +647,7 @@ static void slab_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
-  out_stats->bytes_mapped = SLAB_ARENA_SIZE + sizeof(slab_impl_t);
+  out_stats->bytes_mapped = slab_impl->arena_size + sizeof(slab_impl_t);
   out_stats->bytes_in_use = slab_impl->bytes_in_use;
   out_stats->live_allocations = slab_impl->live_allocations;
   out_stats->bytes_requested = slab_impl->bytes_requested;
@@ -689,7 +699,7 @@ static size_t slab_bytes_mapped(const void* impl)
     return 0;
   }
 
-  return SLAB_ARENA_SIZE + sizeof(slab_impl_t);
+  return slab_impl->arena_size + sizeof(slab_impl_t);
 }
 
 /** @brief Return this backend's vtable (static, immutable); the one exported symbol. */

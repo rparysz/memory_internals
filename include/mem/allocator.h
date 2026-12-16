@@ -51,7 +51,8 @@ typedef enum
   MEM_BACKEND_ID_FREELIST_NEXTFIT,
   MEM_BACKEND_ID_BUDDY,
   MEM_BACKEND_ID_SLAB,
-  MEM_BACKEND_ID_TCACHE, ///< thread-local caches over a locked central pool; the only thread-safe backend
+  MEM_BACKEND_ID_SLAB_HUGE, ///< slab whose arena is backed by 2 MiB transparent huge pages (THP); otherwise identical to MEM_BACKEND_ID_SLAB
+  MEM_BACKEND_ID_TCACHE,    ///< thread-local caches over a locked central pool; the only thread-safe backend
 } mem_backend_id_t;
 
 /**
