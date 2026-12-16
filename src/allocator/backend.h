@@ -32,7 +32,8 @@
 #define BLOCK_SECRET 0xFEDCBA99u
 /** @brief A block's expected magic: its own address XOR BLOCK_SECRET.*/
 #define BLOCK_MAGIC(b) ((uint32_t) ((uintptr_t) (b) ^ BLOCK_SECRET))
-
+/** @brief */
+#define HUGE_PAGE_SIZE (2u * 1024 * 1024)
 // ------------------------------------------------------------------------------------------------
 // Typedefs
 // ------------------------------------------------------------------------------------------------
@@ -115,6 +116,22 @@ static inline void* os_mmap(size_t size)
 {
   void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   return (p == MAP_FAILED) ? NULL : p;
+}
+
+/**
+ * @brief Map @p size anonymous read/write bytes from the kernel.
+ * @return the mapping, or NULL on failure (MAP_FAILED translated to NULL).
+ */
+static inline void* os_mmap_huge(size_t size)
+{
+  size_t rounded = MEM_ALIGN_UP(size, HUGE_PAGE_SIZE);
+  void* p = mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+  if (p == MAP_FAILED)
+  {
+    return NULL;
+  }
+  madvise(p, rounded, MADV_HUGEPAGE);
+  return p;
 }
 
 /**
