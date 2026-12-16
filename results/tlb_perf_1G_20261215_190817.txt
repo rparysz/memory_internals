@@ -1,0 +1,35 @@
+=== tlb_chase 1G 4k ===
+[4k] size=1048576 kB  rss=1048576 kB  anon_huge=0 kB  kernel_page=4 kB
+
+ Performance counter stats for 'build/tlb_chase 1G':
+
+   130.397.151.037      cycles:u                                                              
+     2.042.828.672      instructions:u                                                        
+       525.032.142      dTLB-load-misses:u                                                    
+       525.032.142      dtlb_load_misses.walk_completed:u                                      
+    49.168.786.812      dtlb_load_misses.walk_pending:u                                       
+
+      83,496992521 seconds time elapsed
+
+      81,625563000 seconds user
+       1,018543000 seconds sys
+
+
+
+=== tlb_chase 1G 2m ===
+[2m] size=1048576 kB  rss=1048576 kB  anon_huge=1001472 kB  kernel_page=4 kB
+
+ Performance counter stats for 'build/tlb_chase 1G 2m':
+
+    89.904.190.561      cycles:u                                                              
+     2.042.555.622      instructions:u                                                        
+        36.299.449      dTLB-load-misses:u                                                    
+        36.299.449      dtlb_load_misses.walk_completed:u                                      
+     3.272.778.414      dtlb_load_misses.walk_pending:u                                       
+
+      58,138855138 seconds time elapsed
+
+      56,474749000 seconds user
+       0,694564000 seconds sys
+
+
