@@ -119,7 +119,11 @@ static inline void* os_mmap(size_t size)
 }
 
 /**
- * @brief Map @p size anonymous read/write bytes from the kernel.
+ * @brief Map @p size bytes backed by TRANSPARENT huge pages (THP): an ordinary 4 KiB anonymous
+ *        mapping (length rounded up to a 2 MiB multiple) with madvise(MADV_HUGEPAGE) asking the
+ *        kernel to collapse it to 2 MiB pages. Best-effort and lazy -- collapse happens on fault,
+ *        only across 2 MiB-aligned spans, and the kernel may split back under pressure; the VMA
+ *        still reports a 4 KiB KernelPageSize. No privilege or pre-reservation needed.
  * @return the mapping, or NULL on failure (MAP_FAILED translated to NULL).
  */
 static inline void* os_mmap_huge(size_t size)
@@ -132,6 +136,30 @@ static inline void* os_mmap_huge(size_t size)
   }
   madvise(p, rounded, MADV_HUGEPAGE);
   return p;
+}
+
+/* MAP_HUGE_2MB may be absent from older <sys/mman.h>; derive it from the kernel's encoding. */
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+#ifndef MAP_HUGE_2MB
+#define MAP_HUGE_2MB (21 << MAP_HUGE_SHIFT)
+#endif
+
+/**
+ * @brief Map @p size bytes backed by EXPLICIT 2 MiB huge pages from the hugetlb pool
+ *        (MAP_HUGETLB | MAP_HUGE_2MB). Unlike THP this is guaranteed, not best-effort: the pages
+ *        come from the pre-reserved pool (sysctl vm.nr_hugepages), can't be split to 4 KiB or
+ *        swapped, and the VMA reports a 2 MiB KernelPageSize (no AnonHugePages). The mapping FAILS
+ *        (returns NULL) if the pool can't satisfy @p size -- the caller must have reserved enough.
+ * @return the mapping, or NULL on failure (pool exhausted, or hugetlb unavailable).
+ */
+static inline void* os_mmap_hugetlb(size_t size)
+{
+  size_t rounded = MEM_ALIGN_UP(size, HUGE_PAGE_SIZE);
+  void* p = mmap(NULL, rounded, PROT_READ | PROT_WRITE,
+                 MAP_ANON | MAP_PRIVATE | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+  return (p == MAP_FAILED) ? NULL : p;
 }
 
 /**

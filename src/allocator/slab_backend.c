@@ -449,13 +449,16 @@ static slab_desc_t* refill_class(slab_impl_t* impl, uint8_t class_idx)
 /**
  * @brief Create a slab allocator: two mmaps (impl + arena), bump at the arena base, partial lists and
  *        free_slabs empty (slabs are carved lazily on first alloc). @p id selects the arena backing:
- *        MEM_BACKEND_ID_SLAB_HUGE maps a larger arena with 2 MiB transparent huge pages (os_mmap_huge);
- *        MEM_BACKEND_ID_SLAB uses ordinary 4 KiB pages. Everything downstream is identical.
+ *        MEM_BACKEND_ID_SLAB_HUGE maps a larger arena with 2 MiB TRANSPARENT huge pages (os_mmap_huge);
+ *        MEM_BACKEND_ID_SLAB_HUGETLB uses EXPLICIT hugetlb pages (os_mmap_hugetlb, needs vm.nr_hugepages
+ *        reserved -- NULL if the pool can't satisfy the arena); MEM_BACKEND_ID_SLAB uses ordinary 4 KiB
+ *        pages. Everything downstream is identical.
  * @return the opaque impl, or NULL if either mmap fails (unmaps the impl if the arena map fails).
  */
 static void* slab_create(mem_backend_id_t id)
 {
-  const bool huge = (id == MEM_BACKEND_ID_SLAB_HUGE);
+  const bool hugetlb = (id == MEM_BACKEND_ID_SLAB_HUGETLB);
+  const bool huge = (id == MEM_BACKEND_ID_SLAB_HUGE) || hugetlb;
   const size_t arena_size = huge ? SLAB_HUGE_ARENA_SIZE : SLAB_ARENA_SIZE;
 
   slab_impl_t* impl = os_mmap(sizeof(slab_impl_t));
@@ -466,7 +469,9 @@ static void* slab_create(mem_backend_id_t id)
     return NULL;
   }
 
-  impl->arena_base = huge ? os_mmap_huge(arena_size) : os_mmap(arena_size);
+  impl->arena_base = hugetlb  ? os_mmap_hugetlb(arena_size)
+                     : huge   ? os_mmap_huge(arena_size)
+                              : os_mmap(arena_size);
 
   if (!impl->arena_base)
   {

@@ -121,6 +121,7 @@ static const mem_backend_api_t* get_backend_for(const mem_backend_id_t id)
       return backend_get_buddy_api();
     case MEM_BACKEND_ID_SLAB:
     case MEM_BACKEND_ID_SLAB_HUGE:
+    case MEM_BACKEND_ID_SLAB_HUGETLB:
       return backend_get_slab_api();
     case MEM_BACKEND_ID_TCACHE:
       return backend_get_tcache_api();

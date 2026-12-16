@@ -10,11 +10,14 @@
  *        For each variant we allocate+touch a few MiB of blocks (THP collapses lazily, only on
  *        fault, and only across 2 MiB-aligned regions), then locate the arena VMA from a probe
  *        pointer and read its smaps fields. The tell:
- *          - normal slab  -> anon_huge = 0,  kernel_page = 4     (ordinary 4 KiB pages)
- *          - huge slab    -> anon_huge > 0,  kernel_page = 4     (THP: transparent, so the VMA
- *                                                                 still reports a 4 KiB base size)
+ *          - normal slab   -> anon_huge = 0,  kernel_page = 4      (ordinary 4 KiB pages)
+ *          - THP slab      -> anon_huge > 0,  kernel_page = 4      (transparent: VMA still 4 KiB base)
+ *          - hugetlb slab  -> anon_huge = 0,  kernel_page = 2048   (explicit: the VMA *is* 2 MiB-granular)
  *        (A 1 MiB arena is below the huge-page size and can never go huge, which is why the huge
- *         variant uses a larger arena -- see SLAB_HUGE_ARENA_SIZE.)
+ *         variants use a larger arena -- see SLAB_HUGE_ARENA_SIZE.)
+ *
+ *        The hugetlb variant needs a pre-reserved pool or mem_create() returns NULL:
+ *            sudo sysctl vm.nr_hugepages=64      # 64 x 2 MiB = 128 MiB
  */
 
 #include "mem/allocator.h"
@@ -64,13 +67,17 @@ void probe_backend(const char* label, mem_backend_id_t id)
   vm_smaps_t s{};
   if (probe != nullptr && vm_smaps_for(probe, &s))
   {
-    std::println("{:<12} size={:>7} kB  rss={:>7} kB  anon_huge={:>7} kB  kernel_page={} kB   -> {}",
+    // KernelPageSize = 2048 => explicit hugetlb (2 MiB VMA); else AnonHugePages>0 => THP; else 4 KiB.
+    const char* backing = (s.kernel_page_kb >= 2048) ? "explicit hugetlb (2M)"
+                          : (s.anon_huge_kb > 0)     ? "THP (2M)"
+                                                     : "4K pages";
+    std::println("{:<12} size={:>7} kB  rss={:>7} kB  anon_huge={:>7} kB  kernel_page={:>4} kB   -> {}",
                  label,
                  s.size_kb,
                  s.rss_kb,
                  s.anon_huge_kb,
                  s.kernel_page_kb,
-                 s.anon_huge_kb > 0 ? "HUGE (THP)" : "4K pages");
+                 backing);
   }
   else
   {
@@ -90,6 +97,7 @@ int main()
 {
   std::println("slab arena page backing, read via vm_smaps_for from inside the allocator:\n");
   probe_backend("slab 4K", MEM_BACKEND_ID_SLAB);
-  probe_backend("slab HUGE", MEM_BACKEND_ID_SLAB_HUGE);
+  probe_backend("slab THP", MEM_BACKEND_ID_SLAB_HUGE);
+  probe_backend("slab hugetlb", MEM_BACKEND_ID_SLAB_HUGETLB);
   return 0;
 }
