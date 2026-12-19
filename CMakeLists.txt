@@ -81,6 +81,7 @@ add_executable(vm_demo bench/vm_demo.cpp)
 add_executable(tcache_vm_demo bench/tcache_vm_demo.cpp)
 add_executable(tlb_chase bench/tlb_chase.cpp)
 add_executable(slab_huge_demo bench/slab_huge_demo.cpp)
+add_executable(pmr_demo bench/pmr_demo.cpp)
 
 target_link_libraries(fragmentation PRIVATE mem_alloc)
 target_link_libraries(alloc_bench PRIVATE benchmark::benchmark mem_alloc)
@@ -88,6 +89,7 @@ target_link_libraries(vm_demo PRIVATE mem_alloc vm_inspect)
 target_link_libraries(tcache_vm_demo PRIVATE mem_alloc vm_inspect)
 target_link_libraries(tlb_chase PRIVATE mem_alloc vm_inspect)
 target_link_libraries(slab_huge_demo PRIVATE mem_alloc vm_inspect)
+target_link_libraries(pmr_demo PRIVATE mem_alloc)
 
 gtest_discover_tests(test_allocator)
 
