@@ -44,7 +44,19 @@ add_library(vm_inspect
   src/vm/vm_inspect.c
 )
 
+add_library(preload_mem SHARED preload/preload_mem.c)
+
 target_link_libraries(mem_alloc PUBLIC Threads::Threads)
+target_link_libraries(preload_mem PRIVATE mem_alloc)
+
+# SHARED libs compile with -fPIC automatically, so this is redundant here. Kept
+# explicit to document the requirement: a shared object loads at a different
+# address in every process (and under ASLR), so its code must be
+# position-independent, reaching globals/functions via the GOT/PLT.
+set_target_properties(preload_mem PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(preload_mem PRIVATE -fno-builtin)
+set_target_properties(mem_alloc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 target_include_directories(mem_alloc PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(vm_inspect PUBLIC ${CMAKE_SOURCE_DIR}/include)
 
