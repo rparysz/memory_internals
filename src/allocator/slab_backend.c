@@ -652,6 +652,7 @@ static void slab_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
+  out_stats->ext_frag_applicable = false; /* size-class: largest_free is not a meaningful metric */
   out_stats->bytes_mapped = slab_impl->arena_size + sizeof(slab_impl_t);
   out_stats->bytes_in_use = slab_impl->bytes_in_use;
   out_stats->live_allocations = slab_impl->live_allocations;

@@ -48,6 +48,7 @@ typedef struct
   size_t free_blocks;      ///< free blocks on the free list (0 for backends without one)
   size_t largest_free;     ///< largest single free block (bytes)
   size_t total_free;       ///< total free bytes across all free blocks
+  bool ext_frag_applicable; ///< false for size-class backends (slab, tcache), where largest_free is not a meaningful metric
   size_t bytes_in_use;     ///< live block bytes served (header + payload per live alloc)
   size_t live_allocations; ///< live allocation count -- only set by self-accounting backends
   size_t bytes_requested;  ///< sum of live requested sizes -- only set by self-accounting backends

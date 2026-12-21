@@ -195,6 +195,7 @@ static void mmap_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
+  out_stats->ext_frag_applicable = false; /* one mmap per allocation, no free-list spans */
   out_stats->bytes_mapped = out_stats->bytes_in_use = mmap_impl->bytes_mapped;
   out_stats->bytes_requested = mmap_impl->bytes_requested;
   out_stats->live_allocations = mmap_impl->live_allocations;

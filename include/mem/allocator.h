@@ -11,6 +11,7 @@
 #ifndef ALLOCATOR_H
 #define ALLOCATOR_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -33,6 +34,7 @@ typedef struct
   size_t free_blocks;
   size_t largest_free;
   size_t total_free;
+  bool ext_frag_applicable; ///< external fragmentation is meaningful only for coalescing backends. false for size-class backends (slab, tcache), where largest_free predicts no allocation failure.
   size_t live_allocations;
   size_t bytes_mapped;
   size_t bytes_requested; ///< sum of live requested sizes (what callers asked for)

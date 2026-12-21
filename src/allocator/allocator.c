@@ -317,6 +317,7 @@ void mem_get_stats(mem_allocator_t* a, mem_stats_t* out_stats)
   out_stats->free_blocks = bs.free_blocks;
   out_stats->largest_free = bs.largest_free;
   out_stats->total_free = bs.total_free;
+  out_stats->ext_frag_applicable = bs.ext_frag_applicable;
   out_stats->bytes_requested = bs.bytes_requested;
   out_stats->bytes_in_use = bs.bytes_in_use;
 }

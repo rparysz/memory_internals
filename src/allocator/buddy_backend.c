@@ -638,6 +638,7 @@ static void buddy_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
+  out_stats->ext_frag_applicable = true;
   out_stats->bytes_mapped = BUDDY_ARENA_SIZE + sizeof(buddy_impl_t);
   out_stats->bytes_in_use = buddy_impl->bytes_in_use;
   out_stats->live_allocations = buddy_impl->live_allocations;

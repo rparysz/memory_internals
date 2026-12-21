@@ -984,6 +984,7 @@ static void tcache_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
+  out_stats->ext_frag_applicable = false; /* size-class: largest_free is not a meaningful metric */
   out_stats->bytes_mapped = TCACHE_ARENA_SIZE + sizeof(tcache_impl_t);
 
   pthread_mutex_lock(&tcache_impl->lock);

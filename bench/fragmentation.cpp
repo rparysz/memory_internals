@@ -9,6 +9,7 @@
  */
 
 #include "mem/allocator.h"
+#include <format>
 #include <print>
 #include <random>
 #include <stddef.h>
@@ -101,9 +102,11 @@ int main()
   for (const auto& policy : policies)
   {
     mem_stats_t stats = run(policy.id);
-    double frag = stats.total_free ? 1.0 - static_cast<double>(stats.largest_free) / stats.total_free : 0.0;
+    std::string frag = (stats.ext_frag_applicable && stats.total_free)
+                           ? std::format("{:.3f}", 1.0 - static_cast<double>(stats.largest_free) / stats.total_free)
+                           : "n/a";
     double int_frag = stats.bytes_in_use ? 1.0 - static_cast<double>(stats.bytes_requested) / stats.bytes_in_use : 0.0;
-    std::print("{:<10} {:>12} {:>14} {:>12} {:>8.3f} {:>9.3f}\n",
+    std::print("{:<10} {:>12} {:>14} {:>12} {:>8} {:>9.3f}\n",
                policy.name,
                stats.free_blocks,
                stats.largest_free,

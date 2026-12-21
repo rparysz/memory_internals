@@ -782,6 +782,7 @@ static void freelist_get_stats(void* impl, backend_stats_t* out_stats)
   }
 
   *out_stats = (backend_stats_t){0};
+  out_stats->ext_frag_applicable = true;
   out_stats->bytes_mapped = freelist_impl->arena_size;
   out_stats->bytes_in_use = freelist_impl->bytes_in_use;
   out_stats->live_allocations = freelist_impl->live_allocations;
