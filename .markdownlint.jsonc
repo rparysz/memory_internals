@@ -1,0 +1,10 @@
+{
+  // MD060 enforces one specific table style. These notes mix aligned comparison
+  // tables with compact ones, so disable it rather than reformat every table.
+  "MD060": false,
+
+  // Line length: prose is hand-wrapped to ~80, but table rows, image links, and
+  // file-path links inside list items cannot be wrapped to a fixed column. MD013
+  // only ever fires on those unavoidable lines here, so turn it off.
+  "MD013": false
+}
