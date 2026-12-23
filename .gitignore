@@ -39,4 +39,7 @@ __pycache__/
 .DS_Store
 
 results/bench_*.json
+# ...except the runs the notes cite (provenance behind the tables)
+!results/bench_20261115_114025.json
+!results/bench_20261115_145009.json
 bench_results.json
