@@ -88,6 +88,6 @@ both effects reduce TLB pressure.
   memory / TLB), lwn.net/Articles/250967.
 - Intel 64 and IA-32 Architectures Software Developer's Manual, Vol. 3A §4.5
   (4-level paging).
-- Sibling project [`cache_benchmarks`](../../cache_benchmarks) — the same
+- Sibling project [`cache_benchmarks`](https://github.com/rparysz/cache_benchmarks) — the same
   Skylake-core laptop characterized on the *cache* side (this project is the
   *virtual-memory* side of the same machine).

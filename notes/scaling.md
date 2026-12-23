@@ -76,5 +76,5 @@ physics of the `false_sharing` cache benchmark — except it's **true sharing**
 - **Source**: `src/allocator/tcache_backend.c`, `src/allocator/allocator.c`
 - **Bench**: `bench/alloc_bench.cpp` (the MT sweep)
 - **Related**: the `false_sharing` benchmark in
-  [`cache_benchmarks`](../../cache_benchmarks/notes/false_sharing.md) — same
+  [`cache_benchmarks`](https://github.com/rparysz/cache_benchmarks/blob/main/notes/false_sharing.md) — same
   cache-coherence physics, contrived there, true-shared here.
