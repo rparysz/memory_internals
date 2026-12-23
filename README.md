@@ -151,7 +151,7 @@ The explicit-hugetlb backend needs a reserved pool first:
 
 ## Layout
 
-```
+```text
 include/mem/    public C allocator API (+ the C++ pmr adapter header)
 include/vm/     VM inspector API
 src/allocator/  allocator backends in C (one file per strategy)

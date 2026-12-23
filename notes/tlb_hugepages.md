@@ -139,7 +139,7 @@ still 4 KiB today. Two new backend ids, `SLAB_HUGE` (THP) and
 `SLAB_HUGETLB` (explicit). `bench/slab_huge_demo.cpp` touches ~3 MiB, then reads
 `vm_smaps_for` on its own arena:
 
-```
+```text
 slab 4K       anon_huge=   0   kernel_page=   4   -> 4K pages
 slab THP      anon_huge=4096   kernel_page=   4   -> THP (2M)          (rss=4096)
 slab hugetlb  anon_huge=   0   kernel_page=2048   -> explicit hugetlb  (rss=0)
@@ -151,6 +151,7 @@ The fingerprint from `/proc/self/smaps`: THP shows `AnonHugePages > 0` with
 VMA that are huge-backed, not a page size.)
 
 ★ **THP vs hugetlb — the lessons:**
+
 - **THP pages count in RSS (rss=4096). Hugetlb pages do not (rss=0).** hugetlb is
   tracked separately (`Private_Hugetlb` in smaps). `KernelPageSize = 2048` is the
   hugetlb tell — not RSS. The demo touches ~3 MiB first, so those pages *are*

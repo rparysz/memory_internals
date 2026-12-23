@@ -16,6 +16,7 @@ and the contract is documented on `mem_create`.
 ## The backends
 
 ### `MMAP` — one `mmap` per allocation
+
 The baseline, and the waste benchmark. Every `mem_alloc` is its own
 page-rounded `mmap`. Every `mem_free` is a `munmap`. Mapping one byte costs a
 whole 4 KiB page. It exists to make the cost of *not* managing memory visible —
@@ -23,6 +24,7 @@ everything else is an argument against doing this.
 *Source: `src/allocator/mmap_backend.c`.*
 
 ### `FREELIST` — arena + coalescing free list, four placement policies
+
 One big arena carved with **boundary tags** (a size/used header *and* a footer on
 each block) so a freed block can find its physical neighbors and **coalesce** with
 them in O(1). The free list is a safe-linked doubly-linked list. One backend,
@@ -32,6 +34,7 @@ textbook setup for reproducing the OSTEP fragmentation experiment. This is the
 *Source: `src/allocator/freelist_backend.c`.*
 
 ### `BUDDY` — power-of-two orders, XOR buddy
+
 Blocks are rounded up to a power of two ("order"). Each order has its own free
 list. Freeing computes the buddy's address by **XOR** (`offset ^ size`) and merges
 the pair if the buddy is also free, recursively. This is the **Linux page
@@ -41,6 +44,7 @@ waste.
 *Source: `src/allocator/buddy_backend.c`.*
 
 ### `SLAB` — fixed size classes, O(1), no split/coalesce
+
 Memory is handed out in fixed 16-byte-spaced size classes. Each class keeps a
 free list. Alloc is a pop, free is a push — both O(1), no splitting, no
 coalescing, no scan. This is the Linux **SLUB** small-object model (Bonwick's
@@ -51,6 +55,7 @@ lists** let fully-drained slabs be returned to the OS via `madvise(MADV_DONTNEED
 *Source: `src/allocator/slab_backend.c`.*
 
 ### `SLAB_HUGE` / `SLAB_HUGETLB` — the same slab, on 2 MiB pages
+
 Identical to `SLAB` except the arena is backed by 2 MiB pages instead of 4 KiB:
 `SLAB_HUGE` via **transparent huge pages** (THP, best-effort), `SLAB_HUGETLB` via
 **explicit hugetlb** (reserved pool, guaranteed or fails). Added to prove the
@@ -59,6 +64,7 @@ inspector. See [tlb_hugepages.md](tlb_hugepages.md).
 *Source: `src/allocator/slab_backend.c` (arena `mmap` branches on the id).*
 
 ### `TCACHE` — per-thread caches over a locked central pool
+
 The only concurrent backend, and the project's centerpiece. Each thread has a
 thread-local cache that takes no lock. Misses batch-refill from (and overflows
 batch-flush to) a mutex-protected **central pool**. The central pool *is* the

@@ -65,7 +65,7 @@ that (see [tlb_hugepages.md](tlb_hugepages.md)).
 When a translation misses both TLB levels, the hardware walks a 4-level radix
 tree to turn a virtual address into a physical one:
 
-```
+```text
 PML4  →  PDPT  →  PD  →  PT  →  4 KiB page      (4 memory loads)
 (level 4) (3)     (2)    (1)
 ```

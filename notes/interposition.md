@@ -15,6 +15,7 @@ sits just below each returned pointer so `free()` knows how to release it (tcach
 vs `munmap`) and the pointer stays 16-aligned.
 
 ### Proven to run (not just "didn't crash")
+
 `LD_DEBUG=libs,bindings` showed `/bin/echo` binding `malloc`, `free`, `calloc`,
 `realloc` to `libpreload_mem.so` — *and* libc's own internal calls binding to us
 too — plus the **lazy binds resolving after "transferring control"** (`mem_create`,
@@ -24,6 +25,7 @@ writes our address into the GOT slots, and the PLT stubs route the first call
 through the resolver. (Deeper study filed under the linking backlog item.)
 
 ### The four bugs, each a lesson
+
 Interposing an allocator means it becomes libc's dependency — it gets called from
 inside the very facilities it depends on. Four distinct failures, in order:
 
@@ -67,6 +69,7 @@ inside the very facilities it depends on. Four distinct failures, in order:
    glibc / jemalloc / tcmalloc do.)
 
 ### How real allocators avoid the guard
+
 The reentrancy guard is the right fix *here* because we keep pthread-key TSD on
 purpose (its destructor is our flush-on-exit reclamation). Production allocators
 mostly sidestep the whole problem by putting the thread cache in **native
@@ -83,6 +86,7 @@ drain — filed as a deferred mini-project.
 > TLS so access never calls `malloc` (`-ftls-model=initial-exec`).
 
 ### Smaller observations
+
 - **`free ≪ malloc` is normal.** Most allocations live until process exit and are
   never individually freed (the kernel reclaims the whole address space at once).
   `echo` ended `malloc=31, free=2`. Long-running servers would track closely.
@@ -92,7 +96,9 @@ drain — filed as a deferred mini-project.
   allocating.
 
 ### The debugging method (the transferable skill)
+
 Diagnosed the hang with `gdb -p <pid> -batch -ex bt` on the live hung process:
+
 1. **State R (running) vs S (sleeping) first** — R means *spinning*, not blocked. A
    deadlock would be S plus a `futex`/`pthread_mutex_lock` frame.
 2. **Innermost frame + stack depth** — `calloc@plt` at the top of a 2-frame,
@@ -118,7 +124,7 @@ so its memory is freeable only by it.
 `bench/pmr_demo.cpp` drives a `std::pmr::list<int>` (node-based — each node is a
 small allocation) through it:
 
-```
+```text
 pmr::list size=1000 live_allocations in tcache=1000
 after clear: live_allocations=0
 ```

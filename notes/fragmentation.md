@@ -66,6 +66,7 @@ the same regime as every other timing in the suite, taken from the saved run
 ## Two results worth keeping
 
 ### Header shrink — the glibc fd-in-chunk trick (measured win)
+
 A *free* block's payload is dead space, so the free-list link can live *there*
 instead of in the header. The header then stores only what a *live* block needs.
 Applied across all four free-list backends:
@@ -82,6 +83,7 @@ A *naive* bit-packing attempt (folding flags into spare header bits) saved
 the link out of the header entirely.
 
 ### Buddy's O(1) find was *slower* than the O(15) scan (measured regression)
+
 The buddy find-order loop was replaced with an O(1) bitmap + `__builtin_ctz`.
 Clean pinned A/B (turbo off, CV < 0.5 %): **linear scan 40.1 ns vs bitmap
 50.5 ns — ~26 % slower.** Reverted. Why: the find was never the bottleneck on a
